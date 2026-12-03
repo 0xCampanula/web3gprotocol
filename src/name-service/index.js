@@ -41,18 +41,18 @@ const resolveDomainName = async (domainNameResolver, domainName, chainClient) =>
   return result;
 }
 
-// Follow erc-6821 standard : if there is a contentcontract TXT record 
-// with a common or EIP-3770 address, then go there. Otherwise, go to the resolved address.
-const resolveDomainNameInclErc6821 = async (domainNameResolver, domainName, chainClient, chainList) => {
+// Follow ERC-6821 for plain-address contentcontract TXT records. EIP-3770
+// short-name-prefixed addresses are not supported.
+const resolveDomainNameInclErc6821 = async (domainNameResolver, domainName, chainClient) => {
   let result = null
 
   // ENS
   if(domainNameResolver == "ens") {
-     result = ensResolveDomainNameInclErc6821(domainName, chainClient, chainList)
+     result = ensResolveDomainNameInclErc6821(domainName, chainClient)
   }
   // Linagee
   else if(domainNameResolver == "linagee") {
-    result = linageeResolveDomainNameInclErc6821(domainName, chainClient, chainList)
+    result = linageeResolveDomainNameInclErc6821(domainName, chainClient)
   }
   else {
     throw new Error("Unknown resolver");

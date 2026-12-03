@@ -33,8 +33,9 @@ async function parseAutoUrl(result, path, chainClient) {
   }
 
   // Determine method name
+  // ("web3://addr?query" has no path at all: pathnameParts[1] is undefined)
   let methodName = pathnameParts[1];
-  if(methodName.match(/^[a-zA-Z$_][a-zA-Z0-9$_]*$/) == null) {
+  if(methodName == undefined || methodName.match(/^[a-zA-Z$_][a-zA-Z0-9$_]*$/) == null) {
     throw new Error("Invalid method name");
   }
   result.methodName = methodName;

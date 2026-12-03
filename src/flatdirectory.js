@@ -294,6 +294,19 @@ const isTransportError = (err) => {
   return true
 }
 
+// A contract-reported chunk count drives the Content-Length/Content-Range
+// declarations and the read loop bounds: an absurd value (garbage return from
+// a non-storage contract, or a malicious one) must be rejected instead of
+// being used to derive the file size.
+const MAX_TOTAL_CHUNKS = 1000000
+const validateTotalChunks = (rawValue) => {
+  const totalChunks = Number(rawValue)
+  if(!Number.isSafeInteger(totalChunks) || totalChunks > MAX_TOTAL_CHUNKS) {
+    throw new Error("Invalid chunk count returned by the contract: " + String(rawValue) + " (must be an integer up to " + MAX_TOTAL_CHUNKS + ")")
+  }
+  return totalChunks
+}
+
 /**
  * Probe a contract for FlatDirectory-style chunked storage and, if the file
  * at `pathname` exists, return an HTTP-like response streaming the file
@@ -352,13 +365,14 @@ export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathn
     else {
       // Probe 1: the file must exist and report at least one chunk. Try the
       // batch variant first, then the single-file variant.
+      let rawTotalChunks
       try {
         const res = (await chainClient.callContract({
           contractAddress, abi: flatDirectoryChunkAbi,
           functionName: 'getChunkCountsBatch', args: [[keyHex]],
         })).decodedResult
         interfaceSupported = true
-        totalChunks = Number(res[0])
+        rawTotalChunks = res[0]
       }
       catch(err) {
         // Endpoint-level failure: rethrow, do not poison the contract cache
@@ -369,13 +383,14 @@ export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathn
             functionName: 'countChunks', args: [keyHex],
           })).decodedResult
           interfaceSupported = true
-          totalChunks = Number(res)
+          rawTotalChunks = res
         }
         catch(err2) {
           if(isTransportError(err2)) throw err2
           continue
         }
       }
+      totalChunks = validateTotalChunks(rawTotalChunks)
       if(totalChunks <= 0) continue
 
       // Probe 2: the first chunk must decode as (bytes, bool); this prevents
@@ -428,6 +443,11 @@ export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathn
         getShareState(fileKey, totalChunks).loaded.set(totalChunks - 1, lastChunkBytes)
       }
       totalSize = firstChunkBytes.length * (totalChunks - 1) + lastChunkBytes.length
+      // The derived size feeds Content-Length/Content-Range: never let it
+      // leave the safe integer range
+      if(!Number.isSafeInteger(totalSize)) {
+        throw new Error("Invalid total file size derived from the contract chunk data (" + totalSize + ")")
+      }
 
       cachedMeta = { totalChunks, firstChunkBytes, totalSize }
       if(fileMetaCache.size >= FILE_META_CACHE_MAX_SIZE) {

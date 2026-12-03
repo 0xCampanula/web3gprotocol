@@ -94,6 +94,12 @@ class ChainClient {
     let rpcUrlsErrors = [];
     let output = null;
 
+    // No endpoint to try: fail with an explicit message instead of a
+    // "undefined" error detail
+    if(rpcUrls.length == 0) {
+      throw new Error("No RPC configured for chain " + this.#chain.id)
+    }
+
     // Fallback mode: One after the other
     if(this.#opts.multipleRpcMode == 'fallback') {
       for(rpcUrlUsedIndex = 0; rpcUrlUsedIndex < rpcUrls.length; rpcUrlUsedIndex++) {
@@ -113,7 +119,7 @@ class ChainClient {
       // All RPCs calls failed? 
       if(rpcUrlUsedIndex == rpcUrls.length) {
         // Throw an error with the individual RPC errors
-        throw new RPCsError("All RPC providers failed the request. First RPC provider error: " + rpcUrlsErrors[0], rpcUrls, rpcUrlsErrors)
+        throw new RPCsError("All RPC providers failed the request. " + this.#describeRpcErrors(rpcUrls, rpcUrlsErrors), rpcUrls, rpcUrlsErrors)
       }
     }
     // Parralel mode: The first to answer is used
@@ -131,7 +137,8 @@ class ChainClient {
               return resolve({rpcUrlUsedIndex: rpcIndex, output: output});
             }
             catch(err) {
-              rpcUrlsErrors[rpcIndex] = err
+              // Same element type as fallback mode: error strings
+              rpcUrlsErrors[rpcIndex] = err.toString()
               return reject(err)
             }
           })()
@@ -144,7 +151,7 @@ class ChainClient {
         result = await Promise.any(promises)
       }
       catch(err) {
-        throw new RPCsError("All RPC providers failed the request. First RPC provider error: " + rpcUrlsErrors[0], rpcUrls, rpcUrlsErrors)
+        throw new RPCsError("All RPC providers failed the request. " + this.#describeRpcErrors(rpcUrls, rpcUrlsErrors), rpcUrls, rpcUrlsErrors)
       }
       output = result.output
       rpcUrlUsedIndex = result.rpcUrlUsedIndex
@@ -190,6 +197,9 @@ class ChainClient {
     // affect the iteration in progress
     const rpcUrls = [...this.#chain.rpcUrls]
     const rpcUrlsErrors = []
+    if(rpcUrls.length == 0) {
+      throw new Error("No RPC configured for chain " + this.#chain.id)
+    }
     for(let rpcUrlUsedIndex = 0; rpcUrlUsedIndex < rpcUrls.length; rpcUrlUsedIndex++) {
       try {
         return await this.#rpcBatchCall(rpcUrls[rpcUrlUsedIndex], calls)
@@ -198,7 +208,23 @@ class ChainClient {
         rpcUrlsErrors.push(err.toString())
       }
     }
-    throw new RPCsError("All RPC providers failed the request. First RPC provider error: " + rpcUrlsErrors[0], rpcUrls, rpcUrlsErrors)
+    throw new RPCsError("All RPC providers failed the request. " + this.#describeRpcErrors(rpcUrls, rpcUrlsErrors), rpcUrls, rpcUrlsErrors)
+  }
+
+  /**
+   * Human readable list of the failed calls, so the error carries every
+   * endpoint failure instead of only the first one (or "undefined" when the
+   * list is empty).
+   */
+  #describeRpcErrors(rpcUrls, rpcUrlsErrors) {
+    let parts = []
+    for(let i = 0; i < rpcUrlsErrors.length; i++) {
+      if(rpcUrlsErrors[i] == null) {
+        continue
+      }
+      parts.push((rpcUrls[i] !== undefined ? rpcUrls[i] : "unknown RPC") + ": " + rpcUrlsErrors[i])
+    }
+    return (parts.length > 0 ? parts.join("; ") : "no error details available")
   }
 
   async #rpcBatchCall(rpcUrl, calls) {
@@ -246,9 +272,12 @@ class ChainClient {
     const abortController = new AbortController();
     const timeoutId = setTimeout(() => abortController.abort(), RPC_CALL_TIMEOUT_MS);
 
-    let response;
+    // The timeout (and the abort signal) must cover the whole exchange, body
+    // reading included: an endpoint that sends the headers and then stalls
+    // the body would otherwise hang forever. The timer is therefore cleared
+    // only once the body has been read.
     try {
-      response = await fetch(rpcUrl, {
+      const response = await fetch(rpcUrl, {
         method: 'POST',
         // text/plain keeps the request a CORS "simple request": no OPTIONS
         // preflight round trip before every call. JSON-RPC servers parse the
@@ -259,8 +288,51 @@ class ChainClient {
         body: JSON.stringify(postData),
         signal: abortController.signal
       })
+
+      if(response.status != 200) {
+        throw new Error("RPC returned an error HTTP code: " + response.status);
+      }
+
+      // Read the body with a size cap
+      const contentLength = response.headers.get('content-length');
+      if(contentLength && parseInt(contentLength) > MAX_RPC_RESPONSE_BYTES) {
+        throw new Error("RPC response too large: content-length " + contentLength + " exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes");
+      }
+      let bodyText;
+      if(response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const bodyChunks = [];
+        let totalBytes = 0;
+        while(true) {
+          const {done, value} = await reader.read();
+          if(done) break;
+          totalBytes += value.length;
+          if(totalBytes > MAX_RPC_RESPONSE_BYTES) {
+            await reader.cancel();
+            throw new Error("RPC response too large: exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes");
+          }
+          bodyChunks.push(value);
+        }
+        const mergedBody = new Uint8Array(totalBytes);
+        let mergeOffset = 0;
+        for(const bodyChunk of bodyChunks) {
+          mergedBody.set(bodyChunk, mergeOffset);
+          mergeOffset += bodyChunk.length;
+        }
+        bodyText = new TextDecoder().decode(mergedBody);
+      }
+      else {
+        bodyText = await response.text();
+        if(bodyText.length > MAX_RPC_RESPONSE_BYTES) {
+          throw new Error("RPC response too large: exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes");
+        }
+      }
+
+      return JSON.parse(bodyText);
     }
     catch(err) {
+      // A stalled body read surfaces as an AbortError from the reader: report
+      // it as the same timeout error as a stalled header phase
       if(err && err.name === 'AbortError') {
         throw new Error("RPC request timed out after " + RPC_CALL_TIMEOUT_MS + "ms");
       }
@@ -269,47 +341,6 @@ class ChainClient {
     finally {
       clearTimeout(timeoutId);
     }
-
-    if(response.status != 200) {
-      throw new Error("RPC returned an error HTTP code: " + response.status);
-    }
-
-    // Read the body with a size cap
-    const contentLength = response.headers.get('content-length');
-    if(contentLength && parseInt(contentLength) > MAX_RPC_RESPONSE_BYTES) {
-      throw new Error("RPC response too large: content-length " + contentLength + " exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes");
-    }
-    let bodyText;
-    if(response.body && typeof response.body.getReader === 'function') {
-      const reader = response.body.getReader();
-      const bodyChunks = [];
-      let totalBytes = 0;
-      while(true) {
-        const {done, value} = await reader.read();
-        if(done) break;
-        totalBytes += value.length;
-        if(totalBytes > MAX_RPC_RESPONSE_BYTES) {
-          await reader.cancel();
-          throw new Error("RPC response too large: exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes");
-        }
-        bodyChunks.push(value);
-      }
-      const mergedBody = new Uint8Array(totalBytes);
-      let mergeOffset = 0;
-      for(const bodyChunk of bodyChunks) {
-        mergedBody.set(bodyChunk, mergeOffset);
-        mergeOffset += bodyChunk.length;
-      }
-      bodyText = new TextDecoder().decode(mergedBody);
-    }
-    else {
-      bodyText = await response.text();
-      if(bodyText.length > MAX_RPC_RESPONSE_BYTES) {
-        throw new Error("RPC response too large: exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes");
-      }
-    }
-
-    return JSON.parse(bodyText);
   }
 
   async #rpcCall(rpcUrl, args) {

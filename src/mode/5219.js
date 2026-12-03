@@ -1,5 +1,33 @@
 import { decodeAbiParameters, hexToBytes } from 'viem'
 
+// RFC 7230 header field-name token: any VCHAR except the delimiters, i.e.
+// letters, digits and !#$%&'*+-.^_`|~
+const httpHeaderNameRegex = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/
+// Headers the library computes itself (framing) or that are strictly
+// hop-by-hop for this single exchange: a contract must not be able to set
+// them and desync/frame the response.
+const ignoredContractResponseHeaders = new Set([
+  'content-length', 'transfer-encoding', 'connection', 'keep-alive',
+  'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'upgrade',
+])
+
+// Copy a contract-provided header into the response headers, dropping
+// anything that is not a valid HTTP header (name not a token, CR/LF in the
+// value: header injection / response splitting) and the hop-by-hop plus
+// library-computed ones.
+const addContractResponseHeader = (httpHeaders, headerName, headerValue) => {
+  if(typeof headerName != 'string' || httpHeaderNameRegex.test(headerName) == false) {
+    return
+  }
+  if(typeof headerValue != 'string' || /[\r\n]/.test(headerValue)) {
+    return
+  }
+  if(ignoredContractResponseHeaders.has(headerName.toLowerCase())) {
+    return
+  }
+  httpHeaders[headerName] = headerValue
+}
+
 /**
  * ERC-5219 mode, as introduced via ERC-6944
  * https://eips.ethereum.org/EIPS/eip-5219
@@ -54,7 +82,7 @@ function processResourceRequestContractReturn(client, fetchedUrl, contractReturn
     throw new Error("Invalid HTTP status code returned by contract: " + fetchedUrl.httpCode)
   }
   for(let i = 0; i < decodedContractReturn[2].length; i++) {
-    fetchedUrl.httpHeaders[decodedContractReturn[2][i][0]] = decodedContractReturn[2][i][1];
+    addContractResponseHeader(fetchedUrl.httpHeaders, decodedContractReturn[2][i][0], decodedContractReturn[2][i][1]);
   }
   // Convert it into a Uint8Array byte buffer
   let outputBytes = hexToBytes(decodedContractReturn[1])
@@ -81,7 +109,7 @@ function processResourceRequestContractReturn(client, fetchedUrl, contractReturn
         while(nextChunkUrl !== undefined && nextChunkUrl != "") {
           // URL: If relative, make it absolute
           if(nextChunkUrl.substring(0, 1) == "/") {
-            nextChunkUrl = "web3://" + fetchedUrl.parsedUrl.contractAddress + ":" + fetchedUrl.parsedUrl.chainId + nextChunkUrl
+            nextChunkUrl = "web3://" + fetchedUrl.parsedUrl.contractAddress + "." + fetchedUrl.parsedUrl.chainId + nextChunkUrl
           }
 
           if(visitedChunkUrls.has(nextChunkUrl)) {

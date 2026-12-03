@@ -14,7 +14,7 @@ const gethfsCuratedRpcs = new Map([
   [97, 'https://bsc-testnet.publicnode.com'],
   [43114, 'https://api.avax.network/ext/bc/C/rpc'],
   [43113, 'https://api.avax-test.network/ext/bc/C/rpc'],
-  [100011, 'https://rpc.mainnet.l2.quarkchain.io:8545'],
+  [100011, 'https://100011.rpc.thirdweb.com'],
 ])
 
 // The chain list is expensive to build (hundreds of chains, each looked up in
@@ -29,7 +29,9 @@ function getDefaultChainList() {
   return cachedChainList.map(chain => ({
     ...chain,
     rpcUrls: [...chain.rpcUrls],
-    contracts: {...chain.contracts},
+    // Deep copy: a shallow copy would let callers mutate the nested contract
+    // entries (e.g. contracts.ensRegistry.address) and poison the cache
+    contracts: structuredClone(chain.contracts),
   }))
 }
 
@@ -86,7 +88,33 @@ function buildChainList() {
     // HTTP 522s, and it rejects requests without a browser User-Agent -- use
     // reliable public endpoints instead
     if(originalChain.chainId == 11155111) {
-      defaultRpcs = ["https://ethereum-sepolia.publicnode.com", "https://11155111.rpc.thirdweb.com", "https://sepolia.drpc.org"]
+      defaultRpcs = ["https://ethereum-sepolia.publicnode.com", "https://11155111.rpc.thirdweb.com"]
+    }
+    // OP Mainnet: mainnet.optimism.io is currently unreachable; retain the
+    // two verified public endpoints instead of letting viem reintroduce it.
+    if(originalChain.chainId == 10) {
+      defaultRpcs = ["https://op.api.pocket.network", "https://optimism.publicnode.com"]
+    }
+    // BSC: the old viem inventory injects an Ankr endpoint that now requires
+    // an API key and retired binance.org/defibit/ninicoin hosts. Pin the list
+    // to endpoints verified by eth_chainId.
+    if(originalChain.chainId == 56) {
+      defaultRpcs = [
+        "https://bsc.publicnode.com",
+        "https://bsc-dataseed1.bnbchain.org", "https://bsc-dataseed2.bnbchain.org",
+        "https://bsc-dataseed3.bnbchain.org", "https://bsc-dataseed4.bnbchain.org",
+        "https://bsc-dataseed2.defibit.io", "https://bsc-dataseed3.defibit.io",
+        "https://bsc-dataseed4.defibit.io", "https://bsc-dataseed2.ninicoin.io",
+        "https://bsc-dataseed3.ninicoin.io", "https://bsc-dataseed4.ninicoin.io",
+      ]
+    }
+    if(originalChain.chainId == 97) {
+      defaultRpcs = [
+        "https://bsc-testnet.publicnode.com",
+        "https://data-seed-prebsc-1-s1.bnbchain.org:8545", "https://data-seed-prebsc-2-s1.bnbchain.org:8545",
+        "https://data-seed-prebsc-1-s2.bnbchain.org:8545", "https://data-seed-prebsc-2-s2.bnbchain.org:8545",
+        "https://data-seed-prebsc-1-s3.bnbchain.org:8545", "https://data-seed-prebsc-2-s3.bnbchain.org:8545",
+      ]
     }
 
     // Promote the gethfs-cli endpoint (if any) to the front so it is tried

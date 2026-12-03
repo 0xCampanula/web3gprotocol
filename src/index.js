@@ -8,9 +8,10 @@ import { ChainClientProvider } from './chains/client.js'
 import { fetchFlatDirectoryFile } from './flatdirectory.js'
 
 
-// Shared by parseUrl() and the FlatDirectory probe; use a regex rather than
-// `new URL()`: chain ids exceed the 65535 port limit
-const urlMainPartsRegex = /^(?<protocol>[^:]+):\/\/(?<hostname>[^:\/?]+)(:(?<chainId>[1-9][0-9]*))?(?<path>.*)?$/
+// Shared by parseUrl() and the FlatDirectory probe. The final numeric
+// hostname label is the chain ID, avoiding the 65535 limit and browser port
+// validation of the legacy ":chainId" form: web3://name.11155111/path
+const urlMainPartsRegex = /^(?<protocol>[^:]+):\/\/(?!\.)(?<hostname>[^:\/?]+?)(?<!\.)(?:\.(?<chainId>[1-9][0-9]*))?(?<path>[/?].*)?$/
 
 // Make a one-shot byte ReadableStream from a Uint8Array. Plain stream (no
 // type:"bytes"): nothing uses BYOB readers, and Chrome service workers fail
@@ -91,12 +92,13 @@ class Client {
       // A conclusive "no chunked-storage file" outcome is identical on every
       // RPC endpoint: mark the error so callers do not retry other endpoints
       // (that would only burn their rate limits), and hint at the chain that
-      // was actually queried.
-      if(probeConclusive) {
+      // was actually queried. A URL/argument parsing error is about the URL
+      // itself, not about a missing file: leave it untouched (and retriable).
+      if(probeConclusive && err?.isParseError !== true) {
         err.nonRetriable = true
         const queriedChainId = urlMainPartsRegex.exec(url)?.groups?.chainId ?? "1"
         err.message = err.message + " (no such file on chain " + queriedChainId +
-          " for this contract; if the file lives on another chain, add \":<chainId>\" to the web3 URL)"
+          " for this contract; if the file lives on another chain, add \".<chainId>\" to the web3 URL hostname)"
       }
       throw err;
     }
@@ -128,6 +130,18 @@ class Client {
     return null
   }
 
+  // A resolveMode() call fails either at endpoint level (network, HTTP error
+  // code, timeout, rate limit: another endpoint may still answer, so the
+  // failure must surface) or at contract level (revert, empty return, no such
+  // method: the contract is an auto-mode one, whatever the endpoint).
+  #isEndpointLevelFailure(err) {
+    const errorTexts = (Array.isArray(err?.rpcUrlsErrors) && err.rpcUrlsErrors.length > 0)
+      ? err.rpcUrlsErrors.map(text => String(text))
+      : [String(err?.message || err)]
+    const contractLevelRegex = /revert|no data returned|zero data|decode|abi|not supported|does not exist/i
+    return errorTexts.some(text => contractLevelRegex.test(text) == false)
+  }
+
   /**
    * Probe the contract pointed to by `url` for FlatDirectory-style chunked
    * storage and stream the file at the URL path chunk by chunk.
@@ -140,7 +154,9 @@ class Client {
       // conclusively found nothing servable")
       return undefined;
     }
-    const pathname = decodeURIComponent((urlMainParts.groups.path || '/').split('?')[0])
+    // Drop the search params and the URL fragment: neither is part of the
+    // storage key
+    const pathname = decodeURIComponent((urlMainParts.groups.path || '/').split(/[?#]/)[0])
     // Root path: leave it to the normal flow (serves the default file)
     if(pathname.length <= 1) {
       return undefined;
@@ -152,7 +168,7 @@ class Client {
     let baseParsedUrl = alreadyParsedUrl;
     if(baseParsedUrl == null) {
       const rootUrl = urlMainParts.groups.protocol + '://' + urlMainParts.groups.hostname +
-        (urlMainParts.groups.chainId ? ':' + urlMainParts.groups.chainId : '') + '/'
+        (urlMainParts.groups.chainId ? '.' + urlMainParts.groups.chainId : '') + '/'
       baseParsedUrl = await this.parseUrl(rootUrl)
     }
     const chainClient = this.#chainClientProvider.getChainClient(baseParsedUrl.chainId)
@@ -253,6 +269,17 @@ class Client {
       throw new Error("Bad protocol name");
     }
 
+    // A URL fragment is client-side only: strip it before the path is split
+    // into a mime extension / method arguments (auto), raw calldata (manual)
+    // or a FlatDirectory storage key, none of which may contain it.
+    let urlPath = urlMainParts.path
+    if(urlPath !== undefined) {
+      const fragmentIndex = urlPath.indexOf('#')
+      if(fragmentIndex != -1) {
+        urlPath = urlPath.substring(0, fragmentIndex)
+      }
+    }
+
 
     // Web3 network : if provided in the URL, use it, or mainnet by default
     result.chainId = 1
@@ -281,7 +308,7 @@ class Client {
         // Do the name resolution
         let resolutionInfos = null
         try {
-          resolutionInfos = await resolveDomainNameInclErc6821(domainNameResolver, urlMainParts.hostname, chainClient, this.#chainList)
+          resolutionInfos = await resolveDomainNameInclErc6821(domainNameResolver, urlMainParts.hostname, chainClient)
         }
         catch(err) {
           throw new Error('Failed to resolve domain name ' + urlMainParts.hostname + ' : ' + err);
@@ -346,7 +373,17 @@ class Client {
           result.modeDeterminationReturn = rawOutput.data;
         }
       }
-      catch(err) {/** If call to resolveMode fails, we default to auto */}
+      catch(err) {
+        // Two very different failures end up here:
+        // - endpoint-level (network, HTTP error code, timeout, rate limit):
+        //   the mode is unknown, not "auto"; silently parsing a 5219/manual
+        //   contract as auto would send it a bogus calldata, so surface it
+        // - contract-level (no resolveMode() method, revert, undecodable
+        //   return): the contract simply is an auto-mode one, default to auto
+        if(this.#isEndpointLevelFailure(err)) {
+          throw err
+        }
+      }
       if(result.modeDeterminationReturn !== null) {
         // Bound the cache: evict the oldest entry beyond the cap (a long-lived
         // client such as an extension service worker would otherwise grow it
@@ -375,15 +412,25 @@ class Client {
     }
 
 
-    // Parse the URL per the selected mode
-    if(result.mode == 'manual') {
-      parseManualUrl(result, urlMainParts.path)
+    // Parse the URL per the selected mode. Everything thrown here is a
+    // URL/argument parsing error (not a chain read failure): mark it so that
+    // fetchUrl() does not attribute it to a missing on-chain file.
+    try {
+      if(result.mode == 'manual') {
+        parseManualUrl(result, urlPath)
+      }
+      else if(result.mode == 'auto') {
+        await parseAutoUrl(result, urlPath, chainClient)
+      }
+      else if(result.mode == 'resourceRequest') {
+        parseResourceRequestUrl(result, urlPath)
+      }
     }
-    else if(result.mode == 'auto') {
-      await parseAutoUrl(result, urlMainParts.path, chainClient)
-    }
-    else if(result.mode == 'resourceRequest') {
-      parseResourceRequestUrl(result, urlMainParts.path)
+    catch(err) {
+      if(err != null && typeof err == 'object') {
+        err.isParseError = true
+      }
+      throw err
     }
 
 

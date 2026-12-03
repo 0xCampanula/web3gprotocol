@@ -63,7 +63,7 @@ const linageeResolveDomainName = async (domainName, chainClient) => {
   return result
 }
 
-const linageeResolveDomainNameInclErc6821 = async (domainName, chainClient, chainList) => {
+const linageeResolveDomainNameInclErc6821 = async (domainName, chainClient) => {
   let result = {
     resolver: 'linagee',
     resolverChainId: chainClient.chain().id,
@@ -77,7 +77,7 @@ const linageeResolveDomainNameInclErc6821 = async (domainName, chainClient, chai
     resolveNameCall: null,
     // Enum, possibilities are
     // - direct: Direct domain name to address translation
-    // - contentContractTxt: ERC-6821 Cross-chain resolution via the contentcontract TXT record
+    // - contentContractTxt: ERC-6821 resolution via the contentcontract TXT record
     resolutionType: null,
     // If resolutionType is erc6821, contains the content of the TXT record
     erc6821ContentContractTxt: null,
@@ -95,43 +95,30 @@ const linageeResolveDomainNameInclErc6821 = async (domainName, chainClient, chai
     chainId: chainClient.chain().id,
     result: null
   }
-  result.erc6821ContentContractTxtCall.result = await chainClient.callContract({ 
-    contractAddress: result.erc6821ContentContractTxtCall.contractAddress,
-    abi: linagee.abi,
-    functionName: "getTextRecord",
-    args: [linagee.domainAsBytes32(result.resolvedName), 'contentcontract']
-  });
-  result.erc6821ContentContractTxt = result.erc6821ContentContractTxtCall.result.decodedResult
+  // Deployments that do not implement getTextRecord() would fail the whole
+  // resolution: treat a failing call as "no contentcontract TXT record" and
+  // fall through to direct resolve(), like ens.js does with text()
+  try {
+    result.erc6821ContentContractTxtCall.result = await chainClient.callContract({ 
+      contractAddress: result.erc6821ContentContractTxtCall.contractAddress,
+      abi: linagee.abi,
+      functionName: "getTextRecord",
+      args: [linagee.domainAsBytes32(result.resolvedName), 'contentcontract']
+    });
+    result.erc6821ContentContractTxt = result.erc6821ContentContractTxtCall.result.decodedResult
+  }
+  catch(err) {/** no getTextRecord() support: resolutionType stays direct */}
 
   // contentcontract TXT case
   if(result.erc6821ContentContractTxt) {
     result.resolutionType = 'contentContractTxt'
 
-    let contentContractTxtParts = result.erc6821ContentContractTxt.split(':');
-    // Simple address?
-    if(contentContractTxtParts.length == 1) {
-      if(/^0x[0-9a-fA-F]{40}$/.test(result.erc6821ContentContractTxt) == false) {
-        throw new Error("Invalid address in contentcontract TXT record")
-      }
-      result.resultAddress = result.erc6821ContentContractTxt;
-    }
-    // EIP-3770 address
-    else if(contentContractTxtParts.length == 2) {
-      // Search the chain by its chain short name
-      let chainByShortName = Object.values(chainList).find(chain => chain.shortName == contentContractTxtParts[0])
-      if(chainByShortName == null) {
-        throw new Error("The chain short name of the contentcontract TXT record was not found")
-      }
-      if(/^0x[0-9a-fA-F]{40}$/.test(contentContractTxtParts[1]) == false) {
-        throw new Error("Invalid address in contentcontract TXT record")
-      }
-      result.resultChainId = chainByShortName.id
-      result.resultAddress = contentContractTxtParts[1]
-    }
-    // Mistake
-    else {
+    // Only a plain address is supported. EIP-3770 short-name-prefixed
+    // addresses are intentionally rejected rather than switching chains.
+    if(/^0x[0-9a-fA-F]{40}$/.test(result.erc6821ContentContractTxt) == false) {
       throw new Error("Invalid address in contentcontract TXT record")
     }
+    result.resultAddress = result.erc6821ContentContractTxt;
   }
   // No contentcontract TXT
   else {

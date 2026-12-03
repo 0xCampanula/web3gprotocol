@@ -10,8 +10,7 @@
   "files": [
     "src",
     "README.md",
-    "LICENSE",
-    "update.log"
+    "LICENSE"
   ],
   "author": "nand2",
   "license": "MIT",
