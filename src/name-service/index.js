@@ -24,15 +24,15 @@ const getEligibleDomainNameResolver = (domainName, chainId) => {
 
 // Attempt resolution of the domain name
 // Must return an exception if failure
-const resolveDomainName = async (domainNameResolver, domainName, chainClient) => {
+const resolveDomainName = async (domainNameResolver, domainName, chainClient, signal = undefined) => {
   let result = null;
 
   // ENS
   if(domainNameResolver == "ens") {
-    result = ensResolveDomainName(domainName, chainClient)
+    result = ensResolveDomainName(domainName, chainClient, signal)
   }
   else if(domainNameResolver == "linagee") {
-    result = linageeResolveDomainName(domainName, chainClient)
+    result = linageeResolveDomainName(domainName, chainClient, signal)
   }
   else {
     throw new Error("Unknown resolver");
@@ -43,16 +43,16 @@ const resolveDomainName = async (domainNameResolver, domainName, chainClient) =>
 
 // Follow ERC-6821 for plain-address contentcontract TXT records. EIP-3770
 // short-name-prefixed addresses are not supported.
-const resolveDomainNameInclErc6821 = async (domainNameResolver, domainName, chainClient) => {
+const resolveDomainNameInclErc6821 = async (domainNameResolver, domainName, chainClient, signal = undefined) => {
   let result = null
 
   // ENS
   if(domainNameResolver == "ens") {
-     result = ensResolveDomainNameInclErc6821(domainName, chainClient)
+     result = ensResolveDomainNameInclErc6821(domainName, chainClient, signal)
   }
   // Linagee
   else if(domainNameResolver == "linagee") {
-    result = linageeResolveDomainNameInclErc6821(domainName, chainClient)
+    result = linageeResolveDomainNameInclErc6821(domainName, chainClient, signal)
   }
   else {
     throw new Error("Unknown resolver");

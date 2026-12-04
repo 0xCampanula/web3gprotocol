@@ -30,7 +30,7 @@ const linagee = {
   }
 }
 
-const linageeResolveDomainName = async (domainName, chainClient) => {
+const linageeResolveDomainName = async (domainName, chainClient, signal = undefined) => {
   let result = {
     resolver: 'linagee',
     resolverChainId: chainClient.chain().id,
@@ -53,7 +53,7 @@ const linageeResolveDomainName = async (domainName, chainClient) => {
     abi: linagee.abi,
     functionName: "resolve",
     args: [result.resolvedName]
-  });
+  }, signal);
 
   if(result.resolveNameCall.result.decodedResult == "0x0000000000000000000000000000000000000000") {
     throw new Error("Unable to resolve the argument as an ethereum .og address")
@@ -63,7 +63,7 @@ const linageeResolveDomainName = async (domainName, chainClient) => {
   return result
 }
 
-const linageeResolveDomainNameInclErc6821 = async (domainName, chainClient) => {
+const linageeResolveDomainNameInclErc6821 = async (domainName, chainClient, signal = undefined) => {
   let result = {
     resolver: 'linagee',
     resolverChainId: chainClient.chain().id,
@@ -104,7 +104,7 @@ const linageeResolveDomainNameInclErc6821 = async (domainName, chainClient) => {
       abi: linagee.abi,
       functionName: "getTextRecord",
       args: [linagee.domainAsBytes32(result.resolvedName), 'contentcontract']
-    });
+    }, signal);
     result.erc6821ContentContractTxt = result.erc6821ContentContractTxtCall.result.decodedResult
   }
   catch(err) {/** no getTextRecord() support: resolutionType stays direct */}
@@ -124,7 +124,7 @@ const linageeResolveDomainNameInclErc6821 = async (domainName, chainClient) => {
   else {
     result.resolutionType = 'direct'
 
-    let nameResolution = await linageeResolveDomainName(domainName, chainClient);
+    let nameResolution = await linageeResolveDomainName(domainName, chainClient, signal);
     result.resultAddress = nameResolution.resultAddress;
   }
 

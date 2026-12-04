@@ -1,6 +1,6 @@
 import { normalize as ensNormalize, namehash } from 'viem/ens'
 
-const ensResolveDomainNameInclErc6821 = async (domainName, chainClient) => {
+const ensResolveDomainNameInclErc6821 = async (domainName, chainClient, signal = undefined) => {
   let result = {
     resolver: 'ens',
     resolverChainId: chainClient.chain().id,
@@ -28,7 +28,7 @@ const ensResolveDomainNameInclErc6821 = async (domainName, chainClient) => {
 
   // Get resolver for this domain name
   const nameHash = namehash(result.resolvedName)
-  result.fetchNameResolverCall = await ensGetDomainNameResolver(nameHash, chainClient)
+  result.fetchNameResolverCall = await ensGetDomainNameResolver(nameHash, chainClient, signal)
 
   // Get ENS text
   result.erc6821ContentContractTxtCall = {
@@ -52,7 +52,7 @@ const ensResolveDomainNameInclErc6821 = async (domainName, chainClient) => {
       contractAddress: result.erc6821ContentContractTxtCall.contractAddress,
       functionName: 'text',
       args: [nameHash, "contentcontract"]
-    })
+    }, signal)
     result.erc6821ContentContractTxt = result.erc6821ContentContractTxtCall.result.decodedResult
   }
   catch(err) {/** no text() support: resolutionType stays direct */}
@@ -72,14 +72,14 @@ const ensResolveDomainNameInclErc6821 = async (domainName, chainClient) => {
   else {
     result.resolutionType = 'direct'
 
-    result.resolveNameCall = await ensResolveDomainNameWithResolver(nameHash, chainClient, result.fetchNameResolverCall.result.decodedResult)
+    result.resolveNameCall = await ensResolveDomainNameWithResolver(nameHash, chainClient, result.fetchNameResolverCall.result.decodedResult, signal)
     result.resultAddress = result.resolveNameCall.result.decodedResult
   }
 
   return result
 }
 
-const ensResolveDomainName = async (domainName, chainClient) => {
+const ensResolveDomainName = async (domainName, chainClient, signal = undefined) => {
   let result = {
     resolver: 'ens',
     resolverChainId: chainClient.chain().id,
@@ -97,7 +97,7 @@ const ensResolveDomainName = async (domainName, chainClient) => {
 
   // Get resolver for this domain name
   const nameHash = namehash(result.resolvedName)
-  result.fetchNameResolverCall = await ensGetDomainNameResolver(nameHash, chainClient)
+  result.fetchNameResolverCall = await ensGetDomainNameResolver(nameHash, chainClient, signal)
 
   // Get address
   result.resolveNameCall = await ensResolveDomainNameWithResolver(nameHash, chainClient, result.fetchNameResolverCall.result.decodedResult)
@@ -106,7 +106,7 @@ const ensResolveDomainName = async (domainName, chainClient) => {
   return result
 }
 
-const ensGetDomainNameResolver = async(domainNameHash, chainClient) => {
+const ensGetDomainNameResolver = async(domainNameHash, chainClient, signal = undefined) => {
   // A custom chain list may lack the ENS registry entry for this chain
   if(chainClient.chain().contracts?.ensRegistry?.address == null) {
     throw new Error("No ENS registry is configured for chain " + chainClient.chain().id)
@@ -131,7 +131,7 @@ const ensGetDomainNameResolver = async(domainNameHash, chainClient) => {
     contractAddress: result.contractAddress,
     functionName: 'resolver',
     args: [domainNameHash]
-  })
+  }, signal)
 
   // An unregistered name has resolver 0x0; calling text()/addr() on it would
   // hit an EOA and fail later with a cryptic ABI decode error
@@ -142,7 +142,7 @@ const ensGetDomainNameResolver = async(domainNameHash, chainClient) => {
   return result;
 }
 
-const ensResolveDomainNameWithResolver = async (domainNameHash, chainClient, resolverAddress) => {
+const ensResolveDomainNameWithResolver = async (domainNameHash, chainClient, resolverAddress, signal = undefined) => {
   let result = {
       contractAddress: resolverAddress,
       chainId: chainClient.chain().id,
@@ -162,7 +162,7 @@ const ensResolveDomainNameWithResolver = async (domainNameHash, chainClient, res
     contractAddress: result.contractAddress,
     functionName: 'addr',
     args: [domainNameHash]
-  })
+  }, signal)
 
   if(result.result.decodedResult == null || result.result.decodedResult == "0x0000000000000000000000000000000000000000") {
     throw new Error("Unable to resolve the argument as an ethereum .eth address")

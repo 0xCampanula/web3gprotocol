@@ -28,6 +28,9 @@ const CHUNK_CACHE_GC_INTERVAL_MS = 5 * 60 * 1000
 
 let chunkCacheDb = null
 let chunkCacheDbFailed = false
+// In-flight open request: concurrent callers (several readers of one file)
+// share a single connection instead of each opening their own handle.
+let chunkCacheOpenPromise = null
 let lastChunkCacheGcAt = 0
 
 const openChunkCacheDb = () => {
@@ -37,14 +40,23 @@ const openChunkCacheDb = () => {
 	if(chunkCacheDbFailed || typeof indexedDB == 'undefined') {
 		return Promise.resolve(null)
 	}
-	return new Promise((resolve) => {
+	if(chunkCacheOpenPromise != null) {
+		return chunkCacheOpenPromise
+	}
+	const openPromise = new Promise((resolve) => {
+		// Settles the shared promise and clears it, so a later call either
+		// reuses the connection or retries the open
+		const settle = (db) => {
+			chunkCacheOpenPromise = null
+			resolve(db)
+		}
 		let req
 		try {
 			req = indexedDB.open(CHUNK_CACHE_DB_NAME, CHUNK_CACHE_DB_VERSION)
 		}
 		catch(err) {
 			chunkCacheDbFailed = true
-			resolve(null)
+			settle(null)
 			return
 		}
 		req.onupgradeneeded = () => {
@@ -69,18 +81,38 @@ const openChunkCacheDb = () => {
 			}
 		}
 		req.onsuccess = () => {
-			chunkCacheDb = req.result
-			resolve(chunkCacheDb)
+			const db = req.result
+			chunkCacheDb = db
+			// Another context (a newer version of the code, another tab)
+			// upgraded or deleted the database: this handle cannot run
+			// transactions any more. Close it and drop it, otherwise every
+			// later cache operation fails silently for the rest of the session
+			// and the cache is effectively dead.
+			db.onversionchange = () => {
+				try { db.close() } catch(err) {/** already closing */}
+				if(chunkCacheDb === db) {
+					chunkCacheDb = null
+				}
+			}
+			// The browser closed the connection (storage eviction, shutdown)
+			db.onclose = () => {
+				if(chunkCacheDb === db) {
+					chunkCacheDb = null
+				}
+			}
+			settle(db)
 		}
 		req.onerror = () => {
 			chunkCacheDbFailed = true
-			resolve(null)
+			settle(null)
 		}
 		req.onblocked = () => {
 			chunkCacheDbFailed = true
-			resolve(null)
+			settle(null)
 		}
 	})
+	chunkCacheOpenPromise = openPromise
+	return openPromise
 }
 
 // Loads cached chunk bytes for ids in [fromId, toId) under the given key
@@ -254,6 +286,11 @@ const maybeGcChunkCache = (db) => {
 
 // Reads a single file metadata entry (totalChunks, firstChunkBytes, totalSize)
 // from the persistent IDB cache. Returns null when not found or expired.
+// The age is measured from the record's write time (`created`), which a read
+// never refreshes: were it a last-access stamp, a record read regularly would
+// never expire and an in-place overwritten file would keep its old first chunk
+// and size forever. Records written before `created` existed only carry `at`,
+// which is used as the fallback.
 export const getCachedFileMeta = async (k) => {
 	const db = await openChunkCacheDb()
 	if(db == null) return null
@@ -269,17 +306,17 @@ export const getCachedFileMeta = async (k) => {
 		req.onsuccess = () => {
 			const rec = req.result
 			if(rec == null) { resolve(null); return }
-			if(now - rec.at > FILE_META_TTL_MS) {
+			const createdAt = rec.created != null ? rec.created : rec.at
+			if(now - createdAt > FILE_META_TTL_MS) {
 				try { store.delete(k) } catch(err) {}
 				resolve(null)
 				return
 			}
-			// LRU refresh
-			try { store.put({...rec, at: now}) } catch(err) {}
 			resolve({
 				totalChunks: rec.totalChunks,
 				firstChunkBytes: rec.firstChunkBytes,
 				totalSize: rec.totalSize,
+				created: createdAt,
 			})
 		}
 		req.onerror = () => resolve(null)
@@ -293,12 +330,16 @@ export const putCachedFileMeta = async (k, meta) => {
 	try {
 		const tx = db.transaction(CHUNK_CACHE_STORE_FILEMETA, 'readwrite')
 		const store = tx.objectStore(CHUNK_CACHE_STORE_FILEMETA)
+		const now = Date.now()
 		store.put({
 			k,
 			totalChunks: meta.totalChunks,
 			firstChunkBytes: meta.firstChunkBytes,
 			totalSize: meta.totalSize,
-			at: Date.now(),
+			// Write time: the record expires from here and no read moves it
+			created: meta.created != null ? meta.created : now,
+			// Kept for the store layout/index; not used to judge freshness
+			at: now,
 		})
 	}
 	catch(err) {/** IDB write is best-effort */}
@@ -311,6 +352,24 @@ export const deleteCachedFileMeta = async (k) => {
 	try {
 		const tx = db.transaction(CHUNK_CACHE_STORE_FILEMETA, 'readwrite')
 		tx.objectStore(CHUNK_CACHE_STORE_FILEMETA).delete(k)
+	}
+	catch(err) {/** best-effort */}
+}
+
+// Deletes every cached chunk (payload and LRU metadata) stored under a key
+// prefix. Called when a file's chunk layout changed under us (in-place
+// overwrite): keeping the old bytes would serve two versions of one file.
+export const deleteCachedChunkPrefix = async (prefix) => {
+	const db = await openChunkCacheDb()
+	if(db == null) return
+	try {
+		const tx = db.transaction([CHUNK_CACHE_STORE_DATA, CHUNK_CACHE_STORE_META], 'readwrite')
+		// Chunk keys are prefix + ':' + chunkId, so the range
+		// [prefix + ':', prefix + ';') covers exactly this file's chunks
+		// (':' immediately precedes ';' in the key ordering)
+		const range = IDBKeyRange.bound(prefix + ':', prefix + ';')
+		tx.objectStore(CHUNK_CACHE_STORE_DATA).delete(range)
+		tx.objectStore(CHUNK_CACHE_STORE_META).delete(range)
 	}
 	catch(err) {/** best-effort */}
 }

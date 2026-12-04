@@ -1,6 +1,7 @@
 import { stringToHex, hexToBytes } from 'viem'
 import mime from 'mime'
-import { getCachedChunks, putCachedChunks, getCachedFileMeta, putCachedFileMeta, deleteCachedFileMeta } from './chunk-cache.js'
+import { getCachedChunks, putCachedChunks, getCachedFileMeta, putCachedFileMeta, deleteCachedFileMeta, deleteCachedChunkPrefix } from './chunk-cache.js'
+import { isAbiError } from './chains/client.js'
 
 // Minimal ABI of EthStorage FlatDirectory-style chunked storage contracts.
 // Files are stored in fixed-size chunks and can be read one chunk at a time,
@@ -34,6 +35,27 @@ const flatDirectoryChunkAbi = [
 // overwritten or deleted file is re-probed next time.
 const fileMetaCache = new Map()
 const FILE_META_CACHE_MAX_SIZE = 50
+// In-memory metadata expires fast: an upload that overwrites a file while
+// keeping the same chunk count leaves every cached field valid-looking, so a
+// long TTL would keep serving the previous version's first chunk (which is
+// never re-read) and its size. The TTL is measured from the record's WRITE
+// time, which no read refreshes, and an aged-out record is re-probed against
+// the chain before it is used -- the persistent copy is only a fallback for
+// when that probe cannot reach any endpoint. Metadata is therefore at most
+// 60s stale, and the cost of a miss is one probe.
+const FILE_META_MEMORY_TTL_MS = 60 * 1000
+
+// Stores (or refreshes) the metadata of one file in the memory cache, stamped
+// with its write time, and mirrors it to the persistent IDB cache.
+const rememberFileMeta = (fileKey, meta) => {
+  if(fileMetaCache.size >= FILE_META_CACHE_MAX_SIZE) {
+    fileMetaCache.delete(fileMetaCache.keys().next().value)
+  }
+  const entry = {...meta, created: Date.now()}
+  fileMetaCache.set(fileKey, entry)
+  putCachedFileMeta(fileKey, entry).catch(() => {})
+  return entry
+}
 
 // NOTE: per-file RPC concurrency control was removed -- each reader keeps
 // its full prefetch window (3 concurrent JSON-RPC batches) for maximum
@@ -56,13 +78,53 @@ const UNSUPPORTED_CONTRACT_CACHE_MAX_SIZE = 1000
 // serves the whole batch, and each eth_call keeps its own gas accounting
 // (unlike a multicall contract, where a few 65KB chunks in one shared call
 // would already exceed per-call gas caps). Readers start at the conservative
-// size and adapt per endpoint: batched reads grow the window by 2 after
-// successes, drop it by 1 on HTTP 413, and lock it below a size after the
-// third 413 there (gateways cap request body sizes at wildly different
-// levels -- thirdweb rejects ~10KB bodies, batch-capable gateways accept
-// 2MB responses).
+// size and adapt: batched reads grow the window by 2 after successes, and a
+// response rejected as too large steps it down by one; only the third
+// rejection at the same window size locks the cap below it (see
+// shrinkBatchWindow), which tolerates a gateway that rejects one oversized
+// body without throttling the file forever.
 const CHUNK_BATCH_SIZE_START = 10
 const CHUNK_BATCH_SIZE_MAX = 32
+// How often a locked-down window may recover, and by how much: a gateway body
+// limit can change (edge node, deployment), so a probe that fails three times
+// must not cap the file for the rest of the session. Must stay well below
+// SHARE_STATE_IDLE_MS, otherwise pruneShareState evicts the entry before the
+// recovery check ever runs.
+const BATCH_CAP_RECOVERY_MS = 4 * 60 * 1000
+const BATCH_CAP_RECOVERY_STEP = 4
+
+// Byte budget for a single batch response. Chunk payloads travel hex-encoded,
+// so a chunk costs about two response bytes per payload byte plus a per-call
+// JSON/ABI envelope. chains/client.js rejects any response above 10MB (and a
+// gateway in front of the endpoint may cap lower still), so a window is never
+// planned beyond ~60% of that limit: the remaining 40% absorbs chunk-size
+// variance and envelope overhead, which keeps a window that passes the budget
+// check clear of the client-side cap.
+const BATCH_RESPONSE_BYTE_BUDGET = 6 * 1024 * 1024
+// Upper-bound estimate of one chunk's contribution to a batch response:
+// hex encoding doubles the payload, and the JSON-RPC/ABI envelope of a
+// sub-response stays well under 256 bytes.
+const estimateBatchChunkBytes = (chunkBytes) => chunkBytes * 2 + 256
+
+// True when a batch failed because its response body was too large: an HTTP
+// 413 from the gateway in front of the endpoint, or the client-side response
+// size cap (isResponseTooLarge). The typed fields are checked first, since the
+// message text alone is ambiguous (an RPC URL may itself contain ":413"), and
+// the text fallback mirrors their all-endpoints rule: one endpoint rejecting a
+// body size must not throttle a file the other endpoints serve fine.
+const isBatchTooLargeError = (err) => {
+  if(err == null) {
+    return false
+  }
+  if(err.httpStatus === 413 || err.isResponseTooLarge === true) {
+    return true
+  }
+  if(!Array.isArray(err.rpcUrlsErrors) || err.rpcUrlsErrors.length == 0) {
+    return false
+  }
+  return err.rpcUrlsErrors.every(text => /HTTP code: 413\b/i.test(String(text)) || /response too large/i.test(String(text)))
+}
+
 
 // Shared per-file state that survives across HTTP requests. A media player
 // issues many requests for the same file; without sharing, every request
@@ -89,16 +151,25 @@ const getShareState = (fileKey, totalChunks) => {
       lastActive: 0,
       // Chunks prefetched by a batch but not yet consumed, chunkId -> bytes
       loaded: new Map(),
-      // Adaptive batch window: starts at 10, grows by 2 after every
-      // successful batch, drops by 1 on an HTTP 413. The third 413 at the
-      // same window size marks the endpoint's request-body limit: the
-      // window is then locked below that size and stops probing larger
-      // batches.
+      // Adaptive batch window: starts at 10 and grows by 2 after every
+      // successful batch, bounded by batchSizeCap. An oversized response steps
+      // it down by one; three rejections at the same size lock the cap below
+      // it (see shrinkBatchWindow).
       batchSize: CHUNK_BATCH_SIZE_START,
       batchSizeCap: CHUNK_BATCH_SIZE_MAX,
-      batch413Counts: new Map(),
+      // Rejections of an oversized body, per window size, used to tell a
+      // transient 413 from this endpoint's actual body limit
+      tooLargeCounts: new Map(),
+      // When the cap was last locked, so it can recover later
+      capLockedAt: null,
     }
     fileShareState.set(fileKey, st)
+  }
+  // A cap locked long ago may no longer match the endpoint (gateways change):
+  // give the window one recovery step back so throughput can return.
+  if(st.capLockedAt != null && (Date.now() - st.capLockedAt) > BATCH_CAP_RECOVERY_MS) {
+    st.batchSizeCap = Math.min(CHUNK_BATCH_SIZE_MAX, st.batchSizeCap + BATCH_CAP_RECOVERY_STEP)
+    st.capLockedAt = null
   }
   st.lastActive = Date.now()
   return st
@@ -110,10 +181,52 @@ const getShareState = (fileKey, totalChunks) => {
  * trip per window instead of one per chunk. The next windows are prefetched
  * in the background, keeping three batch requests on the wire and
  * multiplying the sustained supply rate for stream consumers.
+ * @param chunkBytesEstimate known per-chunk byte size of this file, used to
+ *   keep a batch response under BATCH_RESPONSE_BYTE_BUDGET.
+ * @returns {readChunk, shrinkBatchWindow}: the reader, plus the window
+ *   rollback the caller applies when a chunk read reports an oversized
+ *   response (the window is shared per file, not per reader).
  */
-const makeChunkReader = (chainClient, contractAddress, keyHex, totalChunks, fileKey, cachePrefix, bypassChunkCache) => {
+const makeChunkReader = (chainClient, contractAddress, keyHex, totalChunks, fileKey, cachePrefix, bypassChunkCache, chunkBytesEstimate) => {
   const st = getShareState(fileKey, totalChunks)
   const loaded = st.loaded
+  // Widest window this file may ever use: the adaptive size is capped by the
+  // response byte budget, so a large-chunk file never plans a batch that the
+  // client (or gateway) is bound to reject. One chunk always remains allowed.
+  const byteBudgetBatchSize = Math.max(1, Math.min(st.batchSizeCap, Math.floor(BATCH_RESPONSE_BYTE_BUDGET / estimateBatchChunkBytes(chunkBytesEstimate))))
+  // The window lives in the shared per-file state, so an oversized rejection
+  // on any reader must be reflected for everyone: lower it now and lock the
+  // cap, otherwise a window grown earlier would be reused and keep failing.
+  if(st.batchSize > byteBudgetBatchSize) {
+    st.batchSize = byteBudgetBatchSize
+    st.batchSizeCap = byteBudgetBatchSize
+  }
+  // Effective window, never above the budget.
+  const currentBatchSize = () => Math.max(1, Math.min(st.batchSize, byteBudgetBatchSize))
+  // A response body that was too large makes this window known-bad: step it
+  // down by one and serve the chunk alone, so a single transient 413 costs one
+  // round trip instead of throttling the file. Only the third rejection of the
+  // SAME window size is treated as this endpoint's body limit: the cap is then
+  // locked below it (and released again after BATCH_CAP_RECOVERY_MS, see
+  // getShareState) so the growth path cannot keep climbing into a size the
+  // endpoint already refused. The count is per window size, not per
+  // consecutive run: at a hard limit the window oscillates (10 fails, 9 fails,
+  // 8 succeeds, grow to 10...), and a consecutive-run counter would never
+  // reach three while the file kept paying for the failing batches.
+  const shrinkBatchWindow = (failedWindow = currentBatchSize()) => {
+    const rejectedWindow = Math.max(1, failedWindow)
+    const rejections = (st.tooLargeCounts.get(rejectedWindow) || 0) + 1
+    st.tooLargeCounts.set(rejectedWindow, rejections)
+    if(rejections >= 3) {
+      st.batchSizeCap = Math.min(st.batchSizeCap, Math.max(1, rejectedWindow - 1))
+      st.batchSize = Math.min(st.batchSize, st.batchSizeCap)
+      st.capLockedAt = Date.now()
+      st.tooLargeCounts.clear()
+    }
+    else {
+      st.batchSize = Math.max(1, Math.min(rejectedWindow - 1, st.batchSize))
+    }
+  }
   // Background batch prefetches: up to two windows fly behind the batch
   // the consumer is currently waiting on, so three batches are always on the
   // wire. This multiplies the sustained supply rate without larger
@@ -145,10 +258,15 @@ const makeChunkReader = (chainClient, contractAddress, keyHex, totalChunks, file
       functionName: 'readChunk', args: [keyHex, id],
     })).decodedResult
     if(chunk[1] !== true) {
-      // File overwritten or deleted: drop the cached metadata so the
-      // next request re-probes from scratch
+      // File overwritten or deleted: drop everything cached for it -- probe
+      // metadata (memory + IDB), the shared chunk window and the persistent
+      // chunks. Keeping any of them would serve bytes of the previous
+      // version mixed into the new one, and the stale first chunk would never
+      // be re-read (it is never fetched from the chain).
       fileMetaCache.delete(fileKey)
+      fileShareState.delete(fileKey)
       deleteCachedFileMeta(fileKey).catch(() => {})
+      deleteCachedChunkPrefix(cachePrefix).catch(() => {})
       throw new Error("Failed to read chunk " + id + " of " + totalChunks)
     }
     const bytes = hexToBytes(chunk[0])
@@ -181,7 +299,7 @@ const makeChunkReader = (chainClient, contractAddress, keyHex, totalChunks, file
     }
     putCachedChunks(cachePrefix, startId, batchBytes).catch(() => {})
   }
-  return async (chunkId) => {
+  const readChunk = async (chunkId) => {
     const hit = loaded.get(chunkId)
     if(hit != null) {
       loaded.delete(chunkId)
@@ -209,7 +327,7 @@ const makeChunkReader = (chainClient, contractAddress, keyHex, totalChunks, file
     }
     // Batch window: the requested chunk plus the following ones, so
     // sequential reads amortize one HTTP round trip over the whole window.
-    const endId = Math.min(chunkId + st.batchSize, totalChunks)
+    const endId = Math.min(chunkId + currentBatchSize(), totalChunks)
     try {
       const batchPromise = fetchBatch(chunkId, endId)
       // Keep two more windows in flight behind the main batch, so three
@@ -217,7 +335,7 @@ const makeChunkReader = (chainClient, contractAddress, keyHex, totalChunks, file
       let nextStart = endId
       while(nextStart < totalChunks && inflightPrefetches.length < PREFETCH_WINDOW_COUNT) {
         const prefetchStart = nextStart
-        const prefetchEnd = Math.min(prefetchStart + st.batchSize, totalChunks)
+        const prefetchEnd = Math.min(prefetchStart + currentBatchSize(), totalChunks)
         const prefetch = {
           startId: prefetchStart,
           endId: prefetchEnd,
@@ -239,9 +357,10 @@ const makeChunkReader = (chainClient, contractAddress, keyHex, totalChunks, file
       }
       await batchPromise
       // The endpoint accepted this batch size: grow the window for the next
-      // batch (bounded by the locked-in cap)
-      if(st.batchSize < st.batchSizeCap) {
-        st.batchSize = Math.min(st.batchSize + 2, st.batchSizeCap)
+      // batch (bounded by the cap and by the response byte budget)
+      const grownBatchSize = Math.min(st.batchSize + 2, st.batchSizeCap, byteBudgetBatchSize)
+      if(grownBatchSize > st.batchSize) {
+        st.batchSize = grownBatchSize
       }
       const served = loaded.get(chunkId)
       if(served != null) {
@@ -257,21 +376,11 @@ const makeChunkReader = (chainClient, contractAddress, keyHex, totalChunks, file
       if(err != null && typeof err.message == 'string' && err.message.startsWith("Failed to read chunk ")) {
         throw err
       }
-      // HTTP 413 means the request body exceeded the gateway's limit: drop
-      // the window by one. The third 413 at the same window size confirms
-      // the endpoint's body limit -- lock the window below it and stop
-      // probing.
-      if(err != null && typeof err.message == 'string' && err.message.indexOf('413') !== -1) {
-        const rejectedSize = st.batchSize
-        const count413 = (st.batch413Counts.get(rejectedSize) || 0) + 1
-        st.batch413Counts.set(rejectedSize, count413)
-        if(count413 >= 3) {
-          st.batchSizeCap = Math.max(1, Math.min(st.batchSizeCap, rejectedSize - 1))
-          st.batchSize = Math.min(st.batchSize, st.batchSizeCap)
-        }
-        else {
-          st.batchSize = Math.max(1, st.batchSize - 1)
-        }
+      // The response was too large for this window: step it down, lock the cap
+      // if it keeps happening at this size, and serve this chunk with a single
+      // call so the consumer is not left waiting on another oversized attempt.
+      if(isBatchTooLargeError(err)) {
+        shrinkBatchWindow(endId - chunkId)
         return readSingleChunk(chunkId)
       }
       // Other failures (rate limits, network, endpoint errors) surface
@@ -279,6 +388,7 @@ const makeChunkReader = (chainClient, contractAddress, keyHex, totalChunks, file
       throw err
     }
   }
+  return { readChunk, shrinkBatchWindow }
 }
 
 // A probe call failure that depends on the endpoint (network error, HTTP
@@ -288,9 +398,18 @@ const makeChunkReader = (chainClient, contractAddress, keyHex, totalChunks, file
 // over. Only contract-level outcomes (revert, empty/undecodable result)
 // count as "not a chunked-storage contract".
 const isTransportError = (err) => {
+  // Decided on the error object first: an ABI decode failure of a contract
+  // that is not a FlatDirectory is a contract-level outcome, and viem names
+  // it "AbiDecoding*" with a message ("Data size of 4 bytes is too small for
+  // given parameters.") that mentions neither "abi" nor "decode" -- judged by
+  // text alone it looked like an endpoint failure, so an unsupported contract
+  // was re-probed (and reported through onFlatDirectoryProbeError) on every
+  // single request.
+  if(isAbiError(err)) return false
   const msg = String(err?.message || err)
   if(/revert/i.test(msg)) return false
-  if(/zero data|decode|abi/i.test(msg)) return false
+  // Text fallback for errors that do not come from viem
+  if(/zero data|decode|abi|no data returned/i.test(msg)) return false
   return true
 }
 
@@ -318,9 +437,11 @@ const validateTotalChunks = (rawValue) => {
  *   a positive in-range offset is served 206 from that exact byte; an
  *   out-of-range start falls back to the plain 200 full stream. Downloads
  *   always stay sequential from byte 0; no seek fetching.
+ * @param signal aborts the probe calls (never the returned stream: the body
+ *   must stay readable for as long as its consumer needs it)
  * @returns null when the contract is not a flat directory or has no such file
  */
-export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathname, bypassChunkCache = false, byteStart = null) => {
+export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathname, bypassChunkCache = false, byteStart = null, signal = undefined) => {
   pruneShareState()
   const contractCacheKey = chainClient.chain().id + ':' + contractAddress.toLowerCase()
   if(unsupportedContractCache.has(contractCacheKey)) {
@@ -344,118 +465,170 @@ export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathn
     // can play progressively (Chrome stalls on a stream of unknown length)
     let totalSize = 0
     let cachedMeta = fileMetaCache.get(fileKey)
+    // Layout we are about to replace by re-probing. When a file is overwritten
+    // with the same chunk count, the probe below only refreshes the first and
+    // last chunk; every cached middle chunk from this layout must be dropped
+    // or it would be mixed into the new content.
+    let previousMeta = cachedMeta
+    // A record too old to trust: the file may have been overwritten in place
+    // (same chunk count), which every field of the record would hide. It is
+    // kept only as a fallback for when the probe cannot reach any endpoint.
+    let staleCachedMeta = null
+    // The TTL is measured from the record's write time, so an entry in hand is
+    // at most FILE_META_MEMORY_TTL_MS old.
+    if(cachedMeta != null && (Date.now() - (cachedMeta.created || 0)) > FILE_META_MEMORY_TTL_MS) {
+      // Keep the expired in-memory record as an outage fallback (mirroring the
+      // IDB path below) instead of discarding it with no stale option.
+      staleCachedMeta = cachedMeta
+      fileMetaCache.delete(fileKey)
+      cachedMeta = null
+    }
     if(cachedMeta == null && !bypassChunkCache) {
       // Memory cache lost (MV3 service worker restart, or long idle in a
       // long-lived worker) -- try the persistent IDB cache before burning
       // the 3-RPC probe chain that drags trigger on every Range request.
       try {
         cachedMeta = await getCachedFileMeta(fileKey)
-        if(cachedMeta != null) {
+      }
+      catch(err) {/** IDB miss or error: fall through to RPC probe */}
+      if(cachedMeta != null) {
+        if((Date.now() - (cachedMeta.created || 0)) > FILE_META_MEMORY_TTL_MS) {
+          previousMeta = cachedMeta
+          staleCachedMeta = cachedMeta
+          cachedMeta = null
+        }
+        else {
           fileMetaCache.set(fileKey, cachedMeta)
         }
       }
-      catch(err) {/** IDB miss or error: fall through to RPC probe */}
     }
-    if(cachedMeta != null) {
-      interfaceSupported = true
-      totalChunks = cachedMeta.totalChunks
-      firstChunkBytes = cachedMeta.firstChunkBytes
-      totalSize = cachedMeta.totalSize
+    if(bypassChunkCache && cachedMeta != null) {
+      // Hard refresh: the on-chain layout may have changed even though the
+      // cached record is still fresh, so force a re-probe and invalidate the
+      // cached middle chunks from the current layout.
+      previousMeta = cachedMeta
+      if(staleCachedMeta == null) staleCachedMeta = cachedMeta
+      cachedMeta = null
     }
-    else {
-      // Probe 1: the file must exist and report at least one chunk. Try the
-      // batch variant first, then the single-file variant.
-      let rawTotalChunks
+    if(cachedMeta == null) {
       try {
-        const res = (await chainClient.callContract({
-          contractAddress, abi: flatDirectoryChunkAbi,
-          functionName: 'getChunkCountsBatch', args: [[keyHex]],
-        })).decodedResult
-        interfaceSupported = true
-        rawTotalChunks = res[0]
-      }
-      catch(err) {
-        // Endpoint-level failure: rethrow, do not poison the contract cache
-        if(isTransportError(err)) throw err
+        // Probe 1: the file must exist and report at least one chunk. Try the
+        // batch variant first, then the single-file variant.
+        let rawTotalChunks
         try {
           const res = (await chainClient.callContract({
             contractAddress, abi: flatDirectoryChunkAbi,
-            functionName: 'countChunks', args: [keyHex],
-          })).decodedResult
+            functionName: 'getChunkCountsBatch', args: [[keyHex]],
+          }, signal)).decodedResult
           interfaceSupported = true
-          rawTotalChunks = res
+          rawTotalChunks = res[0]
         }
-        catch(err2) {
-          if(isTransportError(err2)) throw err2
-          continue
+        catch(err) {
+          // Endpoint-level failure: rethrow, do not poison the contract cache
+          if(isTransportError(err)) throw err
+          try {
+            const res = (await chainClient.callContract({
+              contractAddress, abi: flatDirectoryChunkAbi,
+              functionName: 'countChunks', args: [keyHex],
+            }, signal)).decodedResult
+            interfaceSupported = true
+            rawTotalChunks = res
+          }
+          catch(err2) {
+            if(isTransportError(err2)) throw err2
+            continue
+          }
         }
-      }
-      totalChunks = validateTotalChunks(rawTotalChunks)
-      if(totalChunks <= 0) continue
+        totalChunks = validateTotalChunks(rawTotalChunks)
+        if(totalChunks <= 0) continue
 
-      // Probe 2: the first chunk must decode as (bytes, bool); this prevents
-      // false positives from contracts whose fallback echoes arbitrary bytes
-      let firstChunk
-      try {
-        firstChunk = (await chainClient.callContract({
-          contractAddress, abi: flatDirectoryChunkAbi,
-          functionName: 'readChunk', args: [keyHex, 0],
-        })).decodedResult
-        if(firstChunk[1] !== true) continue
-      }
-      catch(err) {
-        if(isTransportError(err)) throw err
-        continue
-      }
-      firstChunkBytes = hexToBytes(firstChunk[0])
-      // Share the first chunk with the reader and the persistent cache, so
-      // serving a playhead drag into it never re-fetches it
-      getShareState(fileKey, totalChunks).loaded.set(0, firstChunkBytes)
-      putCachedChunks(fileKey + ':' + totalChunks, 0, [firstChunkBytes]).catch(() => {})
-
-      // Probe 3: the last chunk's length yields the total file size
-      // estimate. Middle chunks are almost always firstChunk.length bytes,
-      // but the uploader grows a chunk by a byte when its payload would
-      // start with 0xEF (EIP-3541), so
-      // firstChunk.length * (totalChunks - 1) + lastChunk.length can run a
-      // few bytes short of the true total. That is harmless here: the
-      // estimate only feeds the Content-Length/Content-Range declarations,
-      // while the stream below locates the range start by accumulating each
-      // chunk's real length. Media elements need a size up front
-      // (Content-Length): Chrome stalls on a 200 stream of unknown length.
-      // The tail bytes are shared with the reader so the last chunk is not
-      // fetched twice.
-      let lastChunkBytes = firstChunkBytes
-      if(totalChunks > 1) {
-        let lastChunk
+        // Probe 2: the first chunk must decode as (bytes, bool); this prevents
+        // false positives from contracts whose fallback echoes arbitrary bytes
+        let firstChunk
         try {
-          lastChunk = (await chainClient.callContract({
+          firstChunk = (await chainClient.callContract({
             contractAddress, abi: flatDirectoryChunkAbi,
-            functionName: 'readChunk', args: [keyHex, totalChunks - 1],
-          })).decodedResult
-          if(lastChunk[1] !== true) continue
+            functionName: 'readChunk', args: [keyHex, 0],
+          }, signal)).decodedResult
+          if(firstChunk[1] !== true) continue
         }
         catch(err) {
           if(isTransportError(err)) throw err
           continue
         }
-        lastChunkBytes = hexToBytes(lastChunk[0])
-        getShareState(fileKey, totalChunks).loaded.set(totalChunks - 1, lastChunkBytes)
-      }
-      totalSize = firstChunkBytes.length * (totalChunks - 1) + lastChunkBytes.length
-      // The derived size feeds Content-Length/Content-Range: never let it
-      // leave the safe integer range
-      if(!Number.isSafeInteger(totalSize)) {
-        throw new Error("Invalid total file size derived from the contract chunk data (" + totalSize + ")")
-      }
+        firstChunkBytes = hexToBytes(firstChunk[0])
+        // A same-count overwrite leaves stale middle chunks cached. Drop the
+        // shared in-memory window and the persistent chunk prefix of the
+        // previous layout before writing the freshly probed first/last chunk,
+        // so middle chunks are re-read from the chain instead of mixed in.
+        if(previousMeta != null) {
+          fileShareState.delete(fileKey)
+          deleteCachedChunkPrefix(fileKey + ':' + previousMeta.totalChunks).catch(() => {})
+        }
+        // Share the first chunk with the reader and the persistent cache, so
+        // serving a playhead drag into it never re-fetches it
+        getShareState(fileKey, totalChunks).loaded.set(0, firstChunkBytes)
+        putCachedChunks(fileKey + ':' + totalChunks, 0, [firstChunkBytes]).catch(() => {})
 
-      cachedMeta = { totalChunks, firstChunkBytes, totalSize }
-      if(fileMetaCache.size >= FILE_META_CACHE_MAX_SIZE) {
-        fileMetaCache.delete(fileMetaCache.keys().next().value)
+        // Probe 3: the last chunk's length yields the total file size
+        // estimate. Middle chunks are almost always firstChunk.length bytes,
+        // but the uploader grows a chunk by a byte when its payload would
+        // start with 0xEF (EIP-3541), so
+        // firstChunk.length * (totalChunks - 1) + lastChunk.length can run a
+        // few bytes short of the true total. That is harmless here: the
+        // estimate only feeds the Content-Length/Content-Range declarations,
+        // while the stream below locates the range start by accumulating each
+        // chunk's real length. Media elements need a size up front
+        // (Content-Length): Chrome stalls on a 200 stream of unknown length.
+        // The tail bytes are shared with the reader so the last chunk is not
+        // fetched twice.
+        let lastChunkBytes = firstChunkBytes
+        if(totalChunks > 1) {
+          let lastChunk
+          try {
+            lastChunk = (await chainClient.callContract({
+              contractAddress, abi: flatDirectoryChunkAbi,
+              functionName: 'readChunk', args: [keyHex, totalChunks - 1],
+            }, signal)).decodedResult
+            if(lastChunk[1] !== true) continue
+          }
+          catch(err) {
+            if(isTransportError(err)) throw err
+            continue
+          }
+          lastChunkBytes = hexToBytes(lastChunk[0])
+          getShareState(fileKey, totalChunks).loaded.set(totalChunks - 1, lastChunkBytes)
+        }
+        totalSize = firstChunkBytes.length * (totalChunks - 1) + lastChunkBytes.length
+        // The derived size feeds Content-Length/Content-Range: never let it
+        // leave the safe integer range
+        if(!Number.isSafeInteger(totalSize)) {
+          throw new Error("Invalid total file size derived from the contract chunk data (" + totalSize + ")")
+        }
+
+        cachedMeta = rememberFileMeta(fileKey, { totalChunks, firstChunkBytes, totalSize })
       }
-      fileMetaCache.set(fileKey, cachedMeta)
-      putCachedFileMeta(fileKey, cachedMeta).catch(() => {})
+      catch(probeErr) {
+        // An endpoint outage must not make an already-probed file unreadable:
+        // serve the last known layout from the persistent cache. Only a real
+        // transport failure (every endpoint failed, see RPCsError) qualifies;
+        // a contract-level outcome still falls through to the normal flow.
+        const isEndpointOutage = Array.isArray(probeErr?.rpcUrlsErrors) && probeErr.rpcUrlsErrors.length > 0 &&
+          isTransportError(probeErr)
+        if(staleCachedMeta == null || !isEndpointOutage) {
+          throw probeErr
+        }
+        cachedMeta = staleCachedMeta
+      }
     }
+    if(cachedMeta == null) {
+      // This key candidate has no file on this contract: try the next form
+      continue
+    }
+    interfaceSupported = true
+    totalChunks = cachedMeta.totalChunks
+    firstChunkBytes = cachedMeta.firstChunkBytes
+    totalSize = cachedMeta.totalSize
 
     // Same content type derivation as manual mode: text/html by default,
     // overridden by the mime type of the path extension. Content-Length is
@@ -464,9 +637,17 @@ export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathn
       'Content-Type': 'text/html',
       'Content-Length': String(totalSize),
     }
-    const mimeType = mime.getType(pathname.split('.').pop())
-    if(mimeType != null) {
-      httpHeaders['Content-Type'] = mimeType
+    // Only a real extension of the last path segment counts: mime.getType()
+    // strips everything up to the last dot OR slash, so a plain segment like
+    // "/json" or "/png" would be read as an extension and served with that
+    // type instead of text/html.
+    const lastPathSegment = pathname.split('/').pop()
+    const lastPathExtensionIndex = lastPathSegment.lastIndexOf('.')
+    if(lastPathExtensionIndex != -1 && lastPathExtensionIndex < lastPathSegment.length - 1) {
+      const mimeType = mime.getType(lastPathSegment.substring(lastPathExtensionIndex + 1))
+      if(mimeType != null) {
+        httpHeaders['Content-Type'] = mimeType
+      }
     }
 
     // Pull-driven stream: chunks are fetched only as the consumer drains the
@@ -500,7 +681,13 @@ export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathn
     // silently pulls the chunks before rangeStart into the shared caches
     // and only starts enqueueing bytes from rangeStart onward.
     const as206 = byteStart != null && byteStart < totalSize
-    const readChunkBatched = makeChunkReader(chainClient, contractAddress, keyHex, totalChunks, fileKey, fileKey + ':' + totalChunks, bypassChunkCache)
+    // Known per-chunk byte size, used to keep a batch response under the
+    // response byte budget. Chunks are near-uniform (totalSize / totalChunks);
+    // the first chunk is a floor for single-chunk files.
+    const chunkBytesEstimate = totalChunks > 0
+      ? Math.max(firstChunkBytes != null ? firstChunkBytes.length : 0, Math.ceil(totalSize / totalChunks))
+      : 0
+    const { readChunk: readChunkBatched, shrinkBatchWindow } = makeChunkReader(chainClient, contractAddress, keyHex, totalChunks, fileKey, fileKey + ':' + totalChunks, bypassChunkCache, chunkBytesEstimate)
     // A chunk-read failure (RPC rate limit, transport error) would error the
     // body stream, which Chrome's media stack surfaces as a network error --
     // visibly reloading the resource. Retry a bounded number of times with a
@@ -521,12 +708,37 @@ export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathn
           if(err != null && typeof err.message == 'string' && err.message.startsWith("Failed to read chunk ")) {
             throw err
           }
+          // An oversized response is retryable, but only after the shared
+          // window has been rolled back: retrying with the same window would
+          // resend the very request that was just rejected.
+          if(isBatchTooLargeError(err)) {
+            shrinkBatchWindow()
+          }
           lastErr = err
         }
       }
       throw lastErr
     }
     let canceled = false
+    // Number of bytes this response advertises through Content-Length. The
+    // total size is derived from the first and last chunk because middle
+    // chunks may be grown or shrunk by a few bytes (the uploader moves a chunk
+    // boundary when its payload would start with 0xEF), so the real byte count
+    // can differ slightly from the declared one. A body that misses only those
+    // few trailing bytes is padded, since a body disagreeing with its own
+    // Content-Length is rejected by Chrome (ERR_CONTENT_LENGTH_MISMATCH).
+    const declaredBodyLength = as206 ? totalSize - rangeStart : totalSize
+    // Largest gap that is still explained by the per-chunk boundary moves
+    // above. A bigger gap means the declared size no longer describes the
+    // on-chain data (stale metadata, overwritten file): padding it would serve
+    // fabricated zero bytes, so the response fails instead.
+    const MAX_BODY_PADDING_BYTES = 32
+    let servedBytes = 0
+    // Real bytes read beyond the declared Content-Length (real > declared).
+    // A small excess is explained by the per-chunk boundary moves (the size
+    // estimate at probe time assumes middle chunks match the first one's
+    // length); a larger one means the cached metadata is stale.
+    let overflowBytes = 0
     // Stream always starts at chunk 0 and advances strictly in file order.
     // The only variable is how much of the front is consumed (pulled into
     // caches but never enqueued) before bytes are handed to Chrome: zero
@@ -547,6 +759,21 @@ export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathn
     // this gate the cut would be re-applied to every subsequent chunk, and
     // a short final chunk could be mistaken for preamble).
     let serving = false
+    // Closes the size gap at the end of the body. Only the few bytes the
+    // per-chunk boundary moves can explain are padded; a larger gap means the
+    // declared length no longer matches the on-chain data, and served bytes
+    // must not be fabricated.
+    const padBodyToDeclaredLength = (controller) => {
+      const missing = declaredBodyLength - servedBytes
+      if(missing <= 0) {
+        return
+      }
+      if(missing > MAX_BODY_PADDING_BYTES) {
+        throw new Error("FlatDirectory file is " + missing + " bytes shorter than its declared Content-Length of " + declaredBodyLength + "; the cached metadata is stale")
+      }
+      controller.enqueue(new Uint8Array(missing))
+      servedBytes = declaredBodyLength
+    }
     const output = new ReadableStream({
       async pull(controller) {
         if(canceled) return
@@ -585,15 +812,58 @@ export const fetchFlatDirectoryFile = async (chainClient, contractAddress, pathn
               }
             }
             nextChunkId++
-            if(chunkBytes.length > 0) {
-              controller.enqueue(chunkBytes)
+            if(chunkBytes.length > 0 && servedBytes < declaredBodyLength) {
+              const room = declaredBodyLength - servedBytes
+              if(chunkBytes.length > room) {
+                // The declared Content-Length is already reached inside this
+                // chunk: the remainder, and every later chunk, is tail data
+                // beyond what the metadata advertised (real > declared).
+                overflowBytes += chunkBytes.length - room
+                chunkBytes = chunkBytes.subarray(0, room)
+              }
+              if(chunkBytes.length > 0) {
+                servedBytes += chunkBytes.length
+                controller.enqueue(chunkBytes)
+              }
+            }
+            else if(chunkBytes.length > 0) {
+              // Already at the declared length: this whole chunk is overflow.
+              overflowBytes += chunkBytes.length
+            }
+            // If the declared length is fully served, any remaining chunks are
+            // tail bytes beyond the advertised Content-Length. A pull that
+            // neither enqueues nor closes freezes the stream (Chrome stops
+            // re-pulling), so terminate here instead of silently stalling.
+            // Measure the overflow by draining the unread chunks (they land in
+            // the shared cache, so a corrected re-request is free), then either
+            // close (within the per-chunk boundary-move tolerance) or fail
+            // (stale metadata: the declared size no longer matches the chain).
+            if(servedBytes >= declaredBodyLength) {
+              while(nextChunkId < totalChunks) {
+                if(canceled) return
+                const tail = await readChunkWithRetry(nextChunkId)
+                overflowBytes += tail.length
+                nextChunkId++
+              }
+              if(overflowBytes > MAX_BODY_PADDING_BYTES) {
+                throw new Error("FlatDirectory file is " + overflowBytes + " bytes longer than its declared Content-Length of " + declaredBodyLength + "; the cached metadata is stale")
+              }
+              padBodyToDeclaredLength(controller)
+              controller.close()
+              return
             }
             if(nextChunkId >= totalChunks) {
+              // The last chunk was shorter than the estimate assumed: pad the
+              // few bytes it can account for so the body still matches the
+              // Content-Length header.
+              padBodyToDeclaredLength(controller)
               controller.close()
             }
             return
           }
-          // Empty file: nothing to serve.
+          // No chunk left to serve (empty file, or a range start inside the
+          // declared size estimate's tail): same gap handling as above.
+          padBodyToDeclaredLength(controller)
           controller.close()
         }
         catch(err) {

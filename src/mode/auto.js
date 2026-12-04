@@ -6,7 +6,7 @@ import { getEligibleDomainNameResolver, resolveDomainName } from '../name-servic
 
 async function parseAutoUrl(result, path, chainClient) {
   // If "/" is called, call the contract with empty calldata
-  if(path === undefined || path == "" || path == "/") {
+  if(path === undefined || path == "") {
     result.contractCallMode = 'calldata'
     result.calldata = '0x'
     return
@@ -23,29 +23,37 @@ async function parseAutoUrl(result, path, chainClient) {
   let pathnameParts = pathname.split('/')  
   let searchParams = new URLSearchParams(matchResult.groups.searchParams);
 
-  // Determine mime, if set
-  let argValueParts = pathnameParts[pathnameParts.length - 1].split('.')
-  if(argValueParts.length > 1) {
-    let specifiedMimeType = mime.getType(argValueParts[argValueParts.length - 1])
-    if(specifiedMimeType != null) {
-      result.contractReturnProcessingOptions.mimeType = specifiedMimeType
+  if(pathname == '' || pathname == '/') {
+    // No method segment ("/", "/?returns=..." or "web3://addr?query"): the
+    // contract is called with empty calldata, and the query parameters
+    // (?returns=, ERC-7087 mime overrides) still apply below.
+    result.contractCallMode = 'calldata'
+    result.calldata = '0x'
+  }
+  else {
+    // Determine mime, if set
+    let argValueParts = pathnameParts[pathnameParts.length - 1].split('.')
+    if(argValueParts.length > 1) {
+      let specifiedMimeType = mime.getType(argValueParts[argValueParts.length - 1])
+      if(specifiedMimeType != null) {
+        result.contractReturnProcessingOptions.mimeType = specifiedMimeType
+      }
     }
-  }
 
-  // Determine method name
-  // ("web3://addr?query" has no path at all: pathnameParts[1] is undefined)
-  let methodName = pathnameParts[1];
-  if(methodName == undefined || methodName.match(/^[a-zA-Z$_][a-zA-Z0-9$_]*$/) == null) {
-    throw new Error("Invalid method name");
-  }
-  result.methodName = methodName;
+    // Determine method name
+    let methodName = pathnameParts[1];
+    if(methodName == undefined || methodName.match(/^[a-zA-Z$_][a-zA-Z0-9$_]*$/) == null) {
+      throw new Error("Invalid method name");
+    }
+    result.methodName = methodName;
 
-  // Determine args
-  pathnameParts = pathnameParts.slice(2)
-  for(let i = 0; i < pathnameParts.length; i++) {
-    let parsedArgument = await parseAutoUrlArgument(pathnameParts[i], chainClient)
-    result.methodArgs.push({type: parsedArgument.type})
-    result.methodArgValues.push(parsedArgument.value)
+    // Determine args
+    pathnameParts = pathnameParts.slice(2)
+    for(let i = 0; i < pathnameParts.length; i++) {
+      let parsedArgument = await parseAutoUrlArgument(pathnameParts[i], chainClient)
+      result.methodArgs.push({type: parsedArgument.type})
+      result.methodArgValues.push(parsedArgument.value)
+    }
   }
 
   // Handle the return definition
@@ -99,6 +107,18 @@ async function parseAutoUrl(result, path, chainClient) {
         let tupleMatch = parts[i].match(/^\((?<tupleComponents>.+)\)(?<arrayDef>[\[\]0-9]*)$/)
         if(tupleMatch) {
           let tupleComponents = recReturnDecodeFn(recReturnDecodeFn, tupleMatch.groups.tupleComponents, depth + 1)
+          // The arrayDef pattern accepts any mix of "[", "]" and digits, so
+          // the assembled type can still be invalid ABI ("tuple[]]"). The
+          // human-readable parser knows no bare "tuple" type, so validate the
+          // original parenthesized text instead: it covers both the components
+          // and the array suffix. Without this an invalid "?returns=" only
+          // failed later, as a viem error while decoding the contract return.
+          try {
+            parseAbiParameter(parts[i] + " xx") // " xx" is necessary (name of var)
+          }
+          catch(err) {
+            throw new Error("Invalid returns argument: " + parts[i])
+          }
           result.push({type: "tuple" + tupleMatch.groups.arrayDef, components: tupleComponents})
         }
         // Basic type
@@ -171,15 +191,16 @@ async function parseAutoUrlArgument(argument, chainClient) {
     value: null
   }
 
-  // URI-percent-encoding decoding
-  let decodedArgument = decodeURIComponent(argument)
-  // Lets see if <type>!<value> or just <value>
-  let ss = decodedArgument.split("!")
+  // Locate the <type>!<value> separator on the RAW (still percent-encoded)
+  // string: decoding the whole argument first turns a percent-encoded "!"
+  // (%21) inside the value into a second separator, so "hello%21world" was
+  // read as the type "hello". Only the two halves get decoded, each on its own.
+  const separatorIndex = argument.indexOf("!")
 
   // Type was provided
-  if(ss.length >= 2) {
-    result.type = ss[0]
-    let argValueStr = ss.slice(1).join("!")
+  if(separatorIndex != -1) {
+    result.type = decodeURIComponent(argument.substr(0, separatorIndex))
+    let argValueStr = decodeURIComponent(argument.substr(separatorIndex + 1))
 
     // If there is a number at the right of the type, extract it
     let typeWithoutSize = ""
@@ -235,6 +256,11 @@ async function parseAutoUrlArgument(argument, chainClient) {
       }
     }
     else if(typeWithoutSize == "address") {
+      // ABI addresses carry no length suffix: "address20!..." is a user typo
+      // that would end up as an invalid ABI type downstream
+      if(typeSize != 0) {
+        throw new Error("Invalid argument type: " + result.type);
+      }
       // Hex address
       if(/^0x[0-9a-fA-F]{40}$/.test(argValueStr)) {
         result.value = argValueStr
@@ -253,9 +279,16 @@ async function parseAutoUrlArgument(argument, chainClient) {
       }
     }
     else if(typeWithoutSize == "string") {
+      // Same for "string20!..." (only bytesXX and intXX/uintXX have a size)
+      if(typeSize != 0) {
+        throw new Error("Invalid argument type: " + result.type);
+      }
       result.value = argValueStr
     }
     else if(typeWithoutSize == "bool") {
+      if(typeSize != 0) {
+        throw new Error("Invalid argument type: " + result.type);
+      }
       if(argValueStr != "false" && argValueStr != "true") {
         throw new Error("Argument must be 'true' or 'false'")
       }
@@ -267,7 +300,7 @@ async function parseAutoUrlArgument(argument, chainClient) {
   }
   // No type specified : we autodetect (same percent-decoding as the typed branch)
   else {
-    let argValueStr = decodedArgument
+    let argValueStr = decodeURIComponent(argument)
 
     // Autodetect uint256
     if(/^[0-9]+$/.test(argValueStr)) {

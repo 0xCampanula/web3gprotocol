@@ -1,6 +1,56 @@
 import fetch from 'cross-fetch'
 import { encodeFunctionData, decodeFunctionResult } from 'viem'
 
+// Marks an error as "the response body was larger than what this client
+// accepts". The flag is carried over to the aggregated RPCsError so a batch
+// caller can retrench its request window instead of failing an entire file
+// because of one oversized response.
+const tooLargeError = (message) => {
+  const err = new Error(message)
+  err.isResponseTooLarge = true
+  return err
+}
+
+/**
+ * True when `err` is (or wraps) an ABI encoding/decoding failure. viem names
+ * those errors "AbiDecoding*"/"AbiEncoding*" and its data-size error text
+ * ("Data size of 4 bytes is too small for given parameters.") mentions neither
+ * "abi" nor "decode", so a message-only test misses them. Such a failure is a
+ * contract-level outcome (the call answered, but with data this interface
+ * cannot decode), never an endpoint-level one.
+ */
+const isAbiError = (err) => {
+  const matches = (candidate) => {
+    if(candidate == null) {
+      return false
+    }
+    const name = candidate.name
+    if(typeof name == 'string' && name.startsWith('Abi')) {
+      return true
+    }
+    return typeof candidate.message == 'string' && /data size of \d+ bytes is too small/i.test(candidate.message)
+  }
+  if(matches(err)) {
+    return true
+  }
+  // viem wraps the root cause in a chain of errors; walk it when available
+  if(typeof err?.walk == 'function') {
+    let found = false
+    try {
+      err.walk((candidate) => {
+        if(matches(candidate)) {
+          found = true
+          return candidate
+        }
+        return undefined
+      })
+    }
+    catch(walkErr) {/** walking is diagnostic only: keep the outer verdict */}
+    return found
+  }
+  return false
+}
+
 /**
  * Handle the instances of Chain clients
  */
@@ -58,7 +108,7 @@ class ChainClient {
    * In case of success or failure, it will return which RPC was called, 
    * and for each, the error if any.
    */
-  async callContract(args) {
+  async callContract(args, signal = undefined) {
     const calldata = encodeFunctionData({
       abi: args.abi,
       functionName: args.functionName,
@@ -68,7 +118,7 @@ class ChainClient {
     const callResult = await this.call({
       to: args.contractAddress,
       data: calldata
-    })
+    }, signal)
 
     const decodedResult = decodeFunctionResult({abi: args.abi, functionName: args.functionName, data: callResult.data})
 
@@ -85,13 +135,20 @@ class ChainClient {
    * https://ethereum.org/en/developers/docs/apis/json-rpc/
    * Return the call result as well as the RPC used and the errors
    * from failed RPCs.
+   * @param signal optional AbortSignal (e.g. the caller's response deadline):
+   *   aborting it aborts the in-flight endpoint request instead of letting it
+   *   keep running against the remaining endpoints.
    */
-  async call(args) {
+  async call(args, signal = undefined) {
      // Copy RPC URLs, so an external mutation of chain.rpcUrls cannot
      // affect the iteration in progress
     let rpcUrls = [...this.#chain.rpcUrls]
     let rpcUrlUsedIndex;
     let rpcUrlsErrors = [];
+    // Same failures as rpcUrlsErrors, kept as error objects: the aggregated
+    // error needs their typed markers (httpStatus, isResponseTooLarge), which
+    // the textual form loses.
+    let rpcErrorObjects = [];
     let output = null;
 
     // No endpoint to try: fail with an explicit message instead of a
@@ -103,15 +160,25 @@ class ChainClient {
     // Fallback mode: One after the other
     if(this.#opts.multipleRpcMode == 'fallback') {
       for(rpcUrlUsedIndex = 0; rpcUrlUsedIndex < rpcUrls.length; rpcUrlUsedIndex++) {
+        // A response deadline (or cancellation) fired: do not burn RPCs
+        // against the remaining endpoints once the caller has stopped waiting.
+        if(signal != null && signal.aborted) {
+          throw signal.reason ?? new Error("Request aborted")
+        }
         let rpcUrl = rpcUrls[rpcUrlUsedIndex]
 
         try {
-          output = await this.#rpcCall(rpcUrl, args)
+          output = await this.#rpcCall(rpcUrl, args, signal)
           break;
         }
         catch(err) {
           // We log the error
           rpcUrlsErrors.push(err.toString())
+          rpcErrorObjects.push(err)
+          // Aborted by the caller: stop trying further endpoints
+          if(signal != null && signal.aborted) {
+            throw signal.reason ?? new Error("Request aborted")
+          }
           // Then We try the next RPC
         }
       }
@@ -119,7 +186,7 @@ class ChainClient {
       // All RPCs calls failed? 
       if(rpcUrlUsedIndex == rpcUrls.length) {
         // Throw an error with the individual RPC errors
-        throw new RPCsError("All RPC providers failed the request. " + this.#describeRpcErrors(rpcUrls, rpcUrlsErrors), rpcUrls, rpcUrlsErrors)
+        throw new RPCsError("All RPC providers failed the request. " + this.#describeRpcErrors(rpcUrls, rpcUrlsErrors), rpcUrls, rpcUrlsErrors, rpcErrorObjects)
       }
     }
     // Parralel mode: The first to answer is used
@@ -133,12 +200,13 @@ class ChainClient {
             let rpcUrl = rpcUrls[rpcIndex]
 
             try {
-              let output = await this.#rpcCall(rpcUrl, args)
+              let output = await this.#rpcCall(rpcUrl, args, signal)
               return resolve({rpcUrlUsedIndex: rpcIndex, output: output});
             }
             catch(err) {
               // Same element type as fallback mode: error strings
               rpcUrlsErrors[rpcIndex] = err.toString()
+              rpcErrorObjects[rpcIndex] = err
               return reject(err)
             }
           })()
@@ -151,7 +219,10 @@ class ChainClient {
         result = await Promise.any(promises)
       }
       catch(err) {
-        throw new RPCsError("All RPC providers failed the request. " + this.#describeRpcErrors(rpcUrls, rpcUrlsErrors), rpcUrls, rpcUrlsErrors)
+        if(signal != null && signal.aborted) {
+          throw signal.reason ?? new Error("Request aborted")
+        }
+        throw new RPCsError("All RPC providers failed the request. " + this.#describeRpcErrors(rpcUrls, rpcUrlsErrors), rpcUrls, rpcUrlsErrors, rpcErrorObjects)
       }
       output = result.output
       rpcUrlUsedIndex = result.rpcUrlUsedIndex
@@ -168,12 +239,12 @@ class ChainClient {
    * Throws only on transport-level failure (all RPCs down, malformed batch
    * response); callers are expected to fall back to individual calls then.
    */
-  async callContractBatch(batchArgs) {
+  async callContractBatch(batchArgs, signal = undefined) {
     const calls = batchArgs.map(args => ({
       to: args.contractAddress,
       data: encodeFunctionData({abi: args.abi, functionName: args.functionName, args: args.args}),
     }))
-    const rawResults = await this.callBatch(calls)
+    const rawResults = await this.callBatch(calls, signal)
     return rawResults.map((raw, i) => {
       if(raw.error != null) {
         return {error: raw.error}
@@ -192,23 +263,25 @@ class ChainClient {
    * Returns an array aligned with `calls` of {result} or {error: Error}.
    * Throws RPCsError when every endpoint fails at transport level.
    */
-  async callBatch(calls) {
+  async callBatch(calls, signal = undefined) {
     // Copy RPC URLs, so an external mutation of chain.rpcUrls cannot
     // affect the iteration in progress
     const rpcUrls = [...this.#chain.rpcUrls]
     const rpcUrlsErrors = []
+    const rpcErrorObjects = []
     if(rpcUrls.length == 0) {
       throw new Error("No RPC configured for chain " + this.#chain.id)
     }
     for(let rpcUrlUsedIndex = 0; rpcUrlUsedIndex < rpcUrls.length; rpcUrlUsedIndex++) {
       try {
-        return await this.#rpcBatchCall(rpcUrls[rpcUrlUsedIndex], calls)
+        return await this.#rpcBatchCall(rpcUrls[rpcUrlUsedIndex], calls, signal)
       }
       catch(err) {
         rpcUrlsErrors.push(err.toString())
+        rpcErrorObjects.push(err)
       }
     }
-    throw new RPCsError("All RPC providers failed the request. " + this.#describeRpcErrors(rpcUrls, rpcUrlsErrors), rpcUrls, rpcUrlsErrors)
+    throw new RPCsError("All RPC providers failed the request. " + this.#describeRpcErrors(rpcUrls, rpcUrlsErrors), rpcUrls, rpcUrlsErrors, rpcErrorObjects)
   }
 
   /**
@@ -227,7 +300,7 @@ class ChainClient {
     return (parts.length > 0 ? parts.join("; ") : "no error details available")
   }
 
-  async #rpcBatchCall(rpcUrl, calls) {
+  async #rpcBatchCall(rpcUrl, calls, signal = undefined) {
     const postData = calls.map(callArgs => {
       if(this.#rpcCallCounters[rpcUrl] === undefined) {
         this.#rpcCallCounters[rpcUrl] = 0;
@@ -241,7 +314,7 @@ class ChainClient {
       };
     })
 
-    const json = await this.#rpcPost(rpcUrl, postData)
+    const json = await this.#rpcPost(rpcUrl, postData, signal)
     if(!Array.isArray(json) || json.length != postData.length) {
       throw new Error("RPC returned a malformed batch response");
     }
@@ -262,7 +335,7 @@ class ChainClient {
     })
   }
 
-  async #rpcPost(rpcUrl, postData) {
+  async #rpcPost(rpcUrl, postData, signal = undefined) {
     // A hung RPC endpoint must not stall the whole request: abort after a
     // timeout so fallback/parallel modes can proceed with other endpoints.
     const RPC_CALL_TIMEOUT_MS = 30000;
@@ -271,6 +344,13 @@ class ChainClient {
     const MAX_RPC_RESPONSE_BYTES = 10 * 1024 * 1024;
     const abortController = new AbortController();
     const timeoutId = setTimeout(() => abortController.abort(), RPC_CALL_TIMEOUT_MS);
+    // The caller's signal (the response deadline of Client.fetchUrl) must stop
+    // this exchange too, otherwise an abandoned request keeps burning the
+    // remaining endpoints. Merged with the local timeout: whichever fires
+    // first aborts the fetch and the body read below.
+    const requestSignal = (signal != null && typeof AbortSignal.any === 'function')
+      ? AbortSignal.any([abortController.signal, signal])
+      : abortController.signal
 
     // The timeout (and the abort signal) must cover the whole exchange, body
     // reading included: an endpoint that sends the headers and then stalls
@@ -286,17 +366,23 @@ class ChainClient {
           'Content-Type': 'text/plain'
         },
         body: JSON.stringify(postData),
-        signal: abortController.signal
+        signal: requestSignal
       })
 
       if(response.status != 200) {
-        throw new Error("RPC returned an error HTTP code: " + response.status);
+        // Carry the HTTP status on the error: callers must be able to tell a
+        // body-limit rejection (413) from anything else. Matching on the
+        // message text alone is unreliable (an RPC URL may itself contain
+        // ":413", and other errors may quote it).
+        const httpErr = new Error("RPC returned an error HTTP code: " + response.status)
+        httpErr.httpStatus = response.status
+        throw httpErr
       }
 
       // Read the body with a size cap
       const contentLength = response.headers.get('content-length');
       if(contentLength && parseInt(contentLength) > MAX_RPC_RESPONSE_BYTES) {
-        throw new Error("RPC response too large: content-length " + contentLength + " exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes");
+        throw tooLargeError("RPC response too large: content-length " + contentLength + " exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes")
       }
       let bodyText;
       if(response.body && typeof response.body.getReader === 'function') {
@@ -309,7 +395,7 @@ class ChainClient {
           totalBytes += value.length;
           if(totalBytes > MAX_RPC_RESPONSE_BYTES) {
             await reader.cancel();
-            throw new Error("RPC response too large: exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes");
+            throw tooLargeError("RPC response too large: exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes")
           }
           bodyChunks.push(value);
         }
@@ -324,7 +410,7 @@ class ChainClient {
       else {
         bodyText = await response.text();
         if(bodyText.length > MAX_RPC_RESPONSE_BYTES) {
-          throw new Error("RPC response too large: exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes");
+          throw tooLargeError("RPC response too large: exceeds the limit of " + MAX_RPC_RESPONSE_BYTES + " bytes")
         }
       }
 
@@ -334,6 +420,11 @@ class ChainClient {
       // A stalled body read surfaces as an AbortError from the reader: report
       // it as the same timeout error as a stalled header phase
       if(err && err.name === 'AbortError') {
+        // Aborted by the caller (response deadline): keep its reason instead
+        // of misreporting it as an endpoint timeout
+        if(signal != null && signal.aborted) {
+          throw (signal.reason instanceof Error ? signal.reason : err);
+        }
         throw new Error("RPC request timed out after " + RPC_CALL_TIMEOUT_MS + "ms");
       }
       throw err;
@@ -343,7 +434,7 @@ class ChainClient {
     }
   }
 
-  async #rpcCall(rpcUrl, args) {
+  async #rpcCall(rpcUrl, args, signal = undefined) {
     if(this.#rpcCallCounters[rpcUrl] === undefined) {
       this.#rpcCallCounters[rpcUrl] = 0;
     }
@@ -359,7 +450,7 @@ class ChainClient {
       ]
     }
 
-    const json = await this.#rpcPost(rpcUrl, postData)
+    const json = await this.#rpcPost(rpcUrl, postData, signal)
 
     // A contract revert (or any JSON-RPC error) carries its reason in
     // json.error; surface it instead of masking it as a missing result.
@@ -382,11 +473,21 @@ class ChainClient {
 }
 
 class RPCsError extends Error {
-  constructor(message = "", rpcUrls, rpcUrlsErrors) {
+  constructor(message = "", rpcUrls, rpcUrlsErrors, rpcErrorObjects = []) {
     super(message);
     this.rpcUrls = rpcUrls;
     this.rpcUrlsErrors = rpcUrlsErrors;
+    // Typed markers of the individual failures, so batch callers can retrench
+    // instead of parsing the aggregated message: a 413 (or a locally rejected
+    // oversized body) on every endpoint means the request itself is too big.
+    const errs = rpcErrorObjects.filter(err => err != null)
+    if(errs.length > 0 && errs.every(err => err.httpStatus === 413)) {
+      this.httpStatus = 413
+    }
+    if(errs.length > 0 && errs.every(err => err.isResponseTooLarge === true)) {
+      this.isResponseTooLarge = true
+    }
   }
 }
 
-export { ChainClientProvider }
+export { ChainClientProvider, isAbiError }

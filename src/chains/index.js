@@ -62,13 +62,14 @@ function buildChainList() {
       /^http[s]?:\/\//.test(rpc)
     )
 
-    // If the chain is available in the viem.sh inventory, merge its endpoints
-    // ahead of the chainid.network ones (viem endpoints are generally
-    // reliable), keeping the chainid.network endpoints as extra candidates so
-    // there is something to fall back to / pick from.
+    // If the chain is available in the viem.sh inventory, APPEND its endpoints
+    // after the curated ones: the list in chainlist.js is probed and ordered by
+    // this project (first endpoint verified with eth_blockNumber, CORS-enabled
+    // providers preferred), so it must win over viem's defaults. viem endpoints
+    // remain as extra fallback candidates.
     const viemChain = viemChainsById.get(originalChain.chainId) || null
     if(viemChain) {
-      defaultRpcs = [...new Set([...viemChain.rpcUrls.default.http, ...defaultRpcs])]
+      defaultRpcs = [...new Set([...defaultRpcs, ...viemChain.rpcUrls.default.http])]
       if(viemChain?.contracts?.ensRegistry) {
         contracts.ensRegistry = {
           address: viemChain.contracts.ensRegistry.address
@@ -76,46 +77,9 @@ function buildChainList() {
       }
     }
 
-    // Final manual overrides :
-    // Ethereum: Cloudflare seems to be flaky lately, use several well-known
-    // free endpoints so a single node failure does not break mainnet access.
-    // (rpc.flashbots.net is deliberately excluded: it 403s every method
-    // outside its transaction-relay whitelist, including eth_call.)
-    if(originalChain.chainId == 1) {
-      defaultRpcs = ["https://ethereum.publicnode.com", "https://eth.drpc.org"]
-    }
-    // Sepolia: the chainid.network/viem default (rpc.sepolia.org) is flaky --
-    // HTTP 522s, and it rejects requests without a browser User-Agent -- use
-    // reliable public endpoints instead
-    if(originalChain.chainId == 11155111) {
-      defaultRpcs = ["https://ethereum-sepolia.publicnode.com", "https://11155111.rpc.thirdweb.com"]
-    }
-    // OP Mainnet: mainnet.optimism.io is currently unreachable; retain the
-    // two verified public endpoints instead of letting viem reintroduce it.
-    if(originalChain.chainId == 10) {
-      defaultRpcs = ["https://op.api.pocket.network", "https://optimism.publicnode.com"]
-    }
-    // BSC: the old viem inventory injects an Ankr endpoint that now requires
-    // an API key and retired binance.org/defibit/ninicoin hosts. Pin the list
-    // to endpoints verified by eth_chainId.
-    if(originalChain.chainId == 56) {
-      defaultRpcs = [
-        "https://bsc.publicnode.com",
-        "https://bsc-dataseed1.bnbchain.org", "https://bsc-dataseed2.bnbchain.org",
-        "https://bsc-dataseed3.bnbchain.org", "https://bsc-dataseed4.bnbchain.org",
-        "https://bsc-dataseed2.defibit.io", "https://bsc-dataseed3.defibit.io",
-        "https://bsc-dataseed4.defibit.io", "https://bsc-dataseed2.ninicoin.io",
-        "https://bsc-dataseed3.ninicoin.io", "https://bsc-dataseed4.ninicoin.io",
-      ]
-    }
-    if(originalChain.chainId == 97) {
-      defaultRpcs = [
-        "https://bsc-testnet.publicnode.com",
-        "https://data-seed-prebsc-1-s1.bnbchain.org:8545", "https://data-seed-prebsc-2-s1.bnbchain.org:8545",
-        "https://data-seed-prebsc-1-s2.bnbchain.org:8545", "https://data-seed-prebsc-2-s2.bnbchain.org:8545",
-        "https://data-seed-prebsc-1-s3.bnbchain.org:8545", "https://data-seed-prebsc-2-s3.bnbchain.org:8545",
-      ]
-    }
+    // Final manual override: none. Per-chain endpoint lists are maintained in
+    // chainlist.js; hardcoding them again here silently discarded the curated
+    // entries (and reintroduced endpoints that had already been dropped there).
 
     // Promote the gethfs-cli endpoint (if any) to the front so it is tried
     // first
