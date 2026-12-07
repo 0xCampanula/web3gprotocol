@@ -1,5 +1,7 @@
 import { normalize as ensNormalize } from 'viem/ens'
 import { stringToHex, stringToBytes } from 'viem'
+import { isContractLevelFailure } from '../chains/client.js'
+import { parseContentContractRecord } from './content-contract-record.js'
 
 const linagee = {
   address :"0x6023E55814DC00F094386d4eb7e17Ce49ab1A190",
@@ -29,6 +31,7 @@ const linagee = {
     return stringToHex(nameWithoutTld, {size: 32});
   }
 }
+
 
 const linageeResolveDomainName = async (domainName, chainClient, signal = undefined) => {
   let result = {
@@ -81,6 +84,8 @@ const linageeResolveDomainNameInclErc6821 = async (domainName, chainClient, sign
     resolutionType: null,
     // If resolutionType is erc6821, contains the content of the TXT record
     erc6821ContentContractTxt: null,
+    // EIP-3770 short name carried by that record, when it had one
+    erc6821ChainShortName: null,
     // Result of the resolution
     resultAddress: null,
     resultChainId: null,
@@ -107,18 +112,23 @@ const linageeResolveDomainNameInclErc6821 = async (domainName, chainClient, sign
     }, signal);
     result.erc6821ContentContractTxt = result.erc6821ContentContractTxtCall.result.decodedResult
   }
-  catch(err) {/** no getTextRecord() support: resolutionType stays direct */}
+  catch(err) {
+    // Only "the contract has no such record / no such method" falls through to
+    // direct resolution; a transport failure is rethrown instead of being
+    // reported later as a resolution failure of resolve().
+    if(!isContractLevelFailure(err, true)) {
+      throw err
+    }
+  }
 
   // contentcontract TXT case
   if(result.erc6821ContentContractTxt) {
     result.resolutionType = 'contentContractTxt'
 
-    // Only a plain address is supported. EIP-3770 short-name-prefixed
-    // addresses are intentionally rejected rather than switching chains.
-    if(/^0x[0-9a-fA-F]{40}$/.test(result.erc6821ContentContractTxt) == false) {
-      throw new Error("Invalid address in contentcontract TXT record")
-    }
-    result.resultAddress = result.erc6821ContentContractTxt;
+    // Plain address or EIP-3770 prefixed one, exactly as in ens.js
+    const record = parseContentContractRecord(result.erc6821ContentContractTxt)
+    result.resultAddress = record.address
+    result.erc6821ChainShortName = record.chainShortName
   }
   // No contentcontract TXT
   else {

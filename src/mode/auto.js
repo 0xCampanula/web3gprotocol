@@ -2,6 +2,7 @@ import mime from 'mime';
 import { parseAbiParameter } from 'viem';
 
 import { getEligibleDomainNameResolver, resolveDomainName } from '../name-service/index.js'
+import { splitPathAndQuery, mimeTypeFromPath } from './common.js'
 
 
 async function parseAutoUrl(result, path, chainClient) {
@@ -15,13 +16,8 @@ async function parseAutoUrl(result, path, chainClient) {
   result.contractCallMode = 'method';
 
   // Separate path from search params
-  let matchResult = path.match(/^(?<pathname>[^?]*)([?](?<searchParams>.*))?$/)
-  if(matchResult == null) {
-    throw new Error("Failed basic parsing of the path");
-  }
-  let pathname = matchResult.groups.pathname
-  let pathnameParts = pathname.split('/')  
-  let searchParams = new URLSearchParams(matchResult.groups.searchParams);
+  const {pathname, searchParams} = splitPathAndQuery(path)
+  let pathnameParts = pathname.split('/')
 
   if(pathname == '' || pathname == '/') {
     // No method segment ("/", "/?returns=..." or "web3://addr?query"): the
@@ -32,12 +28,9 @@ async function parseAutoUrl(result, path, chainClient) {
   }
   else {
     // Determine mime, if set
-    let argValueParts = pathnameParts[pathnameParts.length - 1].split('.')
-    if(argValueParts.length > 1) {
-      let specifiedMimeType = mime.getType(argValueParts[argValueParts.length - 1])
-      if(specifiedMimeType != null) {
-        result.contractReturnProcessingOptions.mimeType = specifiedMimeType
-      }
+    const specifiedMimeType = mimeTypeFromPath(pathname)
+    if(specifiedMimeType != null) {
+      result.contractReturnProcessingOptions.mimeType = specifiedMimeType
     }
 
     // Determine method name

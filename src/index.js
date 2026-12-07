@@ -4,7 +4,7 @@ import { parseManualUrl }  from './mode/manual.js';
 import { parseAutoUrl } from './mode/auto.js';
 import { parseResourceRequestUrl, processResourceRequestContractReturn } from './mode/5219.js';
 import { getEligibleDomainNameResolver, resolveDomainNameInclErc6821 } from './name-service/index.js';
-import { ChainClientProvider, isAbiError } from './chains/client.js'
+import { ChainClientProvider, isContractLevelFailure } from './chains/client.js'
 import { fetchFlatDirectoryFile } from './flatdirectory.js'
 
 
@@ -185,7 +185,7 @@ class Client {
     }
 
     let contractReturn = await this.fetchContractReturn(parsedUrl, signal)
-    let result = await this.processContractReturn(parsedUrl, contractReturn)
+    let result = await this.processContractReturn(parsedUrl, contractReturn, signal)
 
     return result;
   }
@@ -200,29 +200,19 @@ class Client {
     return null
   }
 
-  // A resolveMode() call fails either at endpoint level (network, HTTP error
-  // code, timeout, rate limit: another endpoint may still answer, so the
-  // failure must surface) or at contract level (revert, empty return, no such
-  // method: the contract is an auto-mode one, whatever the endpoint).
-  // The failure is endpoint-level only when EVERY endpoint failed that way:
-  // as soon as one endpoint answered at contract level, the contract itself
-  // has been characterised and the remaining endpoints' transport errors mean
-  // nothing.
-  #isEndpointLevelFailure(err) {
-    // Decided on the error object first: an ABI encoding/decoding failure is a
-    // contract-level outcome (the call answered, but with data this interface
-    // cannot decode). viem names those "AbiDecoding*"/"AbiEncoding*" and its
-    // data-size message ("Data size of 4 bytes is too small for given
-    // parameters.") contains none of the words matched below, so by text alone
-    // the failure looked endpoint-level and was rethrown.
-    if(isAbiError(err)) {
-      return false
+  // EIP-3770 short name -> chain id, looked up in the chain list this client
+  // was built with. A custom list may add chains (and the extension rewrites
+  // the list on every config change), so the name must resolve against that
+  // list and not against a bundled copy. Comparison is case-insensitive: short
+  // names are lowercase in the registry, but a TXT record is untrusted input.
+  #chainIdForShortName(shortName) {
+    const wantedShortName = String(shortName).toLowerCase()
+    for(const chain of Object.values(this.#chainList)) {
+      if(chain != null && String(chain.shortName || '').toLowerCase() === wantedShortName) {
+        return chain.id
+      }
     }
-    const errorTexts = (Array.isArray(err?.rpcUrlsErrors) && err.rpcUrlsErrors.length > 0)
-      ? err.rpcUrlsErrors.map(text => String(text))
-      : [String(err?.message || err)]
-    const contractLevelRegex = /revert|no data returned|zero data|decode|abi|not supported|does not exist/i
-    return errorTexts.every(text => contractLevelRegex.test(text) == false)
+    return null
   }
 
   /**
@@ -298,6 +288,9 @@ class Client {
         resolutionType: 'direct',
         // If resolutionType is erc6821, contains the content of the TXT record
         erc6821ContentContractTxt: null,
+        // EIP-3770 short name carried by that record (null for a plain
+        // address), resolved to resultChainId by parseUrl()
+        erc6821ChainShortName: null,
         // Result of the resolution
         resultAddress: null,
         resultChainId: null,
@@ -412,6 +405,22 @@ class Client {
           throw new Error('Failed to resolve domain name ' + urlMainParts.hostname + ' : ' + err);
         }
 
+        // ERC-6821 lets the contentcontract record carry an EIP-3770 short-name
+        // prefix ("sep:0x..."), which MOVES the request to that chain. The
+        // prefix is resolved here rather than inside the resolver, because the
+        // chain list belongs to this client: a short name it does not know is a
+        // name it cannot serve, and that must fail with a message saying so
+        // instead of silently staying on the chain of the URL.
+        if(resolutionInfos.erc6821ChainShortName != null) {
+          const recordChainId = this.#chainIdForShortName(resolutionInfos.erc6821ChainShortName)
+          if(recordChainId == null) {
+            throw new Error('Failed to resolve domain name ' + urlMainParts.hostname +
+              ' : its contentcontract TXT record points to the unknown EIP-3770 short name "' +
+              resolutionInfos.erc6821ChainShortName + '"')
+          }
+          resolutionInfos.resultChainId = recordChainId
+        }
+
         // Store infos about the name resolution
         result.nameResolution = {...result.nameResolution, ...resolutionInfos}
 
@@ -478,7 +487,7 @@ class Client {
         //   contract as auto would send it a bogus calldata, so surface it
         // - contract-level (no resolveMode() method, revert, undecodable
         //   return): the contract simply is an auto-mode one, default to auto
-        if(this.#isEndpointLevelFailure(err)) {
+        if(!isContractLevelFailure(err)) {
           throw err
         }
       }
@@ -575,8 +584,11 @@ class Client {
   /**
    * Execute a parsed web3:// URL from parseUrl().
    * Returns an http code, http headers, and a Uint8Array body.
+   * @param signal aborts the work started while building the response (an
+   *   ERC-5219 web3-next-chunk chain keeps fetching during streaming, and must
+   *   stop when the caller has given the request up).
    */
-  async processContractReturn(parsedUrl, contractReturn) {
+  async processContractReturn(parsedUrl, contractReturn, signal = undefined) {
     // Contract return processing
     let fetchedUrl = {
       httpCode: 200,
@@ -622,7 +634,7 @@ class Client {
       fetchedUrl.httpHeaders['Content-Type'] = 'application/json'
     }
     else if(parsedUrl.contractReturnProcessing == 'decodeErc5219Request') {
-      processResourceRequestContractReturn(this, fetchedUrl, contractReturn.data)
+      processResourceRequestContractReturn(this, fetchedUrl, contractReturn.data, signal)
     } 
 
     return fetchedUrl;

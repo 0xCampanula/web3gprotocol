@@ -109,8 +109,11 @@ const resolveChunkUrl = (chunkOrigin, currentPath, nextChunkUrl) => {
   return chunkOrigin + resolved.pathname + resolved.search + resolved.hash
 }
 
-// For a given contract return, extract the http code, headers and body
-function processResourceRequestContractReturn(client, fetchedUrl, contractReturn) {
+// For a given contract return, extract the http code, headers and body.
+// `signal` is the caller's abort signal: the web3-next-chunk chain keeps
+// issuing RPC calls while the body is being consumed, and must stop as soon as
+// the request is abandoned (deadline fired, navigation away).
+function processResourceRequestContractReturn(client, fetchedUrl, contractReturn, signal = undefined) {
   // Do the ABI decoding with the ERC5219 interface, get the vars
   // Official interface second argumetn is "string", we do "bytes" to additionally support binary data
   // Being discussed
@@ -194,8 +197,8 @@ function processResourceRequestContractReturn(client, fetchedUrl, contractReturn
           chunkCount++;
 
           // Fetch the next chunk
-          let parsedNextChunkUrl = await client.parseUrl(nextChunkUrl)
-          let nextChunkContractReturn = await client.fetchContractReturn(parsedNextChunkUrl)
+          let parsedNextChunkUrl = await client.parseUrl(nextChunkUrl, signal)
+          let nextChunkContractReturn = await client.fetchContractReturn(parsedNextChunkUrl, signal)
           if(stopped) {
             return;
           }

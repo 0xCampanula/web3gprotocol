@@ -52,6 +52,37 @@ const isAbiError = (err) => {
 }
 
 /**
+ * True when an aggregated RPC failure shows that the CONTRACT (not the
+ * transport) refused the call: it reverted, has no such method, or answered
+ * with data this interface cannot decode.
+ *
+ * The two callers need opposite strictness, and the difference matters when
+ * endpoints disagree (one rate-limited, the others reverted):
+ * - mode detection passes `false`: ONE endpoint that reached the contract
+ *   already characterises it ("this contract has no resolveMode()"), so the
+ *   request must degrade to auto mode instead of failing.
+ * - name resolution passes `true`: concluding "this name has no contentcontract
+ *   record" while another endpoint merely timed out would hide an outage and
+ *   report a wrong answer, so every endpoint has to have said it.
+ *
+ * Judged on the error object first: an ABI decode failure of a contract that
+ * is not a FlatDirectory/ENS resolver is a contract-level outcome, and viem's
+ * data-size message mentions neither "abi" nor "decode", so a text-only test
+ * classified it backwards and re-probed the contract on every request.
+ */
+const isContractLevelFailure = (err, requireAllEndpoints = false) => {
+	if(isAbiError(err)) {
+		return true
+	}
+	const errorTexts = (Array.isArray(err?.rpcUrlsErrors) && err.rpcUrlsErrors.length > 0)
+		? err.rpcUrlsErrors.map(text => String(text))
+		: [String(err?.message || err)]
+	const contractLevelRegex = /revert|no data returned|zero data|decode|abi|not supported|does not exist/i
+	const verdicts = errorTexts.map(text => contractLevelRegex.test(text))
+	return requireAllEndpoints ? verdicts.every(Boolean) : verdicts.some(Boolean)
+}
+
+/**
  * Handle the instances of Chain clients
  */
 class ChainClientProvider {
@@ -273,12 +304,24 @@ class ChainClient {
       throw new Error("No RPC configured for chain " + this.#chain.id)
     }
     for(let rpcUrlUsedIndex = 0; rpcUrlUsedIndex < rpcUrls.length; rpcUrlUsedIndex++) {
+      // Same rule as call(): once the caller has stopped waiting (response
+      // deadline, cancellation), the remaining endpoints must not be burned --
+      // each of them may hold the request for its full timeout, so a batch
+      // issued against N endpoints after the deadline would keep the worker
+      // busy (and their rate limits consumed) for N x 30s.
+      if(signal != null && signal.aborted) {
+        throw signal.reason ?? new Error("Request aborted")
+      }
       try {
         return await this.#rpcBatchCall(rpcUrls[rpcUrlUsedIndex], calls, signal)
       }
       catch(err) {
         rpcUrlsErrors.push(err.toString())
         rpcErrorObjects.push(err)
+        // Aborted by the caller: stop trying further endpoints
+        if(signal != null && signal.aborted) {
+          throw signal.reason ?? new Error("Request aborted")
+        }
       }
     }
     throw new RPCsError("All RPC providers failed the request. " + this.#describeRpcErrors(rpcUrls, rpcUrlsErrors), rpcUrls, rpcUrlsErrors, rpcErrorObjects)
@@ -376,6 +419,22 @@ class ChainClient {
         // ":413", and other errors may quote it).
         const httpErr = new Error("RPC returned an error HTTP code: " + response.status)
         httpErr.httpStatus = response.status
+        // Rate limiters (429) usually say how long to wait before retrying, as
+        // seconds or as an HTTP date. Kept in milliseconds so the retry loop
+        // below can honour it instead of guessing a delay.
+        const retryAfter = response.headers.get('retry-after')
+        if(retryAfter != null) {
+          const retryAfterSeconds = Number(retryAfter)
+          if(Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0) {
+            httpErr.retryAfterMs = Math.round(retryAfterSeconds * 1000)
+          }
+          else {
+            const retryAfterDate = Date.parse(retryAfter)
+            if(Number.isFinite(retryAfterDate)) {
+              httpErr.retryAfterMs = Math.max(0, retryAfterDate - Date.now())
+            }
+          }
+        }
         throw httpErr
       }
 
@@ -487,7 +546,22 @@ class RPCsError extends Error {
     if(errs.length > 0 && errs.every(err => err.isResponseTooLarge === true)) {
       this.isResponseTooLarge = true
     }
+    // Every endpoint rate-limited: a transient condition the chunk reader backs
+    // off on. Typed here (like the 413 marker) so callers do not have to parse
+    // "HTTP code: 429" out of the aggregated message.
+    if(errs.length > 0 && errs.every(err => err.httpStatus === 429)) {
+      this.httpStatus = 429
+      let retryAfterMs = 0
+      for(const err of errs) {
+        if(typeof err.retryAfterMs === 'number' && err.retryAfterMs > retryAfterMs) {
+          retryAfterMs = err.retryAfterMs
+        }
+      }
+      if(retryAfterMs > 0) {
+        this.retryAfterMs = retryAfterMs
+      }
+    }
   }
 }
 
-export { ChainClientProvider, isAbiError }
+export { ChainClientProvider, isAbiError, isContractLevelFailure }

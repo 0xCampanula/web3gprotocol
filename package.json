@@ -1,6 +1,6 @@
 {
   "name": "web3gprotocol",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Parse and execute ERC-6860 web3:// URLs",
   "type": "module",
   "exports": {
@@ -14,6 +14,26 @@
   ],
   "author": "nand2",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xCampanula/web3gprotocol.git"
+  },
+  "homepage": "https://github.com/0xCampanula/web3gprotocol#readme",
+  "bugs": {
+    "url": "https://github.com/0xCampanula/web3gprotocol/issues"
+  },
+  "keywords": [
+    "web3",
+    "ethereum",
+    "erc-4804",
+    "erc-6860",
+    "erc-5018",
+    "erc-5219",
+    "erc-6821",
+    "flatdirectory",
+    "ethstorage",
+    "evm"
+  ],
   "engines": {
     "node": ">=18"
   },
@@ -21,5 +41,12 @@
     "cross-fetch": "^4.0.0",
     "mime": "^4.0.0",
     "viem": "1.17.2"
+  },
+  "devDependencies": {
+    "jest": "^29.5.0",
+    "toml": "3.0.0"
+  },
+  "scripts": {
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js"
   }
 }

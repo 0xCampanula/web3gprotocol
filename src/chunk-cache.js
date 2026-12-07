@@ -25,6 +25,21 @@ const CHUNK_CACHE_MAX_BYTES = 512 * 1024 * 1024
 const CHUNK_CACHE_EVICT_TO_BYTES = 384 * 1024 * 1024
 const CHUNK_CACHE_TTL_MS = 60 * 60 * 1000
 const CHUNK_CACHE_GC_INTERVAL_MS = 5 * 60 * 1000
+// A cached chunk's LRU stamp is refreshed at most this often. A sequential read
+// of a large file touches every one of its chunks, so refreshing on every hit
+// turned the read path into one metadata write per chunk (~1700 IndexedDB
+// writes plus WAL churn to play a 110MB file) without improving the eviction
+// order: chunks of one file are read, and therefore stamped, in write order
+// anyway. A minute of granularity is far finer than the one-hour TTL.
+const CHUNK_CACHE_LRU_REFRESH_MS = 60 * 1000
+
+// Stored byte length of a cache entry. Records written by an older version may
+// lack `len`; subtracting undefined from the running total turned it into NaN,
+// which silently disabled the size-based eviction for the whole GC pass.
+const metaByteLength = (meta) => {
+	const len = (meta != null) ? meta.len : undefined
+	return (typeof len == 'number' && Number.isFinite(len) && len > 0) ? len : 0
+}
 
 let chunkCacheDb = null
 let chunkCacheDbFailed = false
@@ -115,6 +130,23 @@ const openChunkCacheDb = () => {
 	return openPromise
 }
 
+// Opens a readwrite transaction over the two chunk stores. Returns null when
+// the connection cannot serve one (closed by a version change, storage
+// evicted), which every caller treats as a cache miss.
+const openChunkStores = (db) => {
+	try {
+		const tx = db.transaction([CHUNK_CACHE_STORE_DATA, CHUNK_CACHE_STORE_META], 'readwrite')
+		return {
+			tx,
+			dataStore: tx.objectStore(CHUNK_CACHE_STORE_DATA),
+			metaStore: tx.objectStore(CHUNK_CACHE_STORE_META),
+		}
+	}
+	catch(err) {
+		return null
+	}
+}
+
 // Loads cached chunk bytes for ids in [fromId, toId) under the given key
 // prefix. Returns a Map of chunkId -> Uint8Array for the entries found and
 // still fresh; expired entries are deleted in the same transaction.
@@ -124,17 +156,12 @@ export const getCachedChunks = async (prefix, fromId, toId) => {
 	if(db == null) {
 		return result
 	}
+	const stores = openChunkStores(db)
+	if(stores == null) {
+		return result
+	}
+	const {tx, dataStore, metaStore} = stores
 	return new Promise((resolve) => {
-		let tx
-		try {
-			tx = db.transaction([CHUNK_CACHE_STORE_DATA, CHUNK_CACHE_STORE_META], 'readwrite')
-		}
-		catch(err) {
-			resolve(result)
-			return
-		}
-		const dataStore = tx.objectStore(CHUNK_CACHE_STORE_DATA)
-		const metaStore = tx.objectStore(CHUNK_CACHE_STORE_META)
 		const now = Date.now()
 		const doomedKeys = []
 		let pending = toId - fromId
@@ -174,11 +201,16 @@ export const getCachedChunks = async (prefix, fromId, toId) => {
 				dataReq.onsuccess = () => {
 					const rec = dataReq.result
 					if(rec != null) {
-						meta.at = now
-						try {
-							metaStore.put(meta)
+						// Only re-stamp an entry whose LRU time has aged: rewriting it
+						// on every hit is pure write amplification on a sequential
+						// read, and the order it would record is the read order.
+						if(now - (meta.at || 0) > CHUNK_CACHE_LRU_REFRESH_MS) {
+							meta.at = now
+							try {
+								metaStore.put(meta)
+							}
+							catch(err) {/** LRU refresh is optional */}
 						}
-						catch(err) {/** LRU refresh is optional */}
 						result.set(id, rec.bytes)
 					}
 					onDone()
@@ -200,17 +232,12 @@ export const putCachedChunks = async (prefix, startId, bytesList) => {
 	if(db == null) {
 		return
 	}
+	const stores = openChunkStores(db)
+	if(stores == null) {
+		return
+	}
+	const {tx, dataStore, metaStore} = stores
 	await new Promise((resolve) => {
-		let tx
-		try {
-			tx = db.transaction([CHUNK_CACHE_STORE_DATA, CHUNK_CACHE_STORE_META], 'readwrite')
-		}
-		catch(err) {
-			resolve()
-			return
-		}
-		const dataStore = tx.objectStore(CHUNK_CACHE_STORE_DATA)
-		const metaStore = tx.objectStore(CHUNK_CACHE_STORE_META)
 		const now = Date.now()
 		for(let i = 0; i < bytesList.length; i++) {
 			const bytes = bytesList[i]
@@ -263,7 +290,7 @@ const maybeGcChunkCache = (db) => {
 						return
 					}
 					const meta = cursor2.value
-					totalBytes -= meta.len
+					totalBytes -= metaByteLength(meta)
 					dataStore.delete(meta.k)
 					cursor2.delete()
 					cursor2.continue()
@@ -276,7 +303,7 @@ const maybeGcChunkCache = (db) => {
 				cursor.delete()
 			}
 			else {
-				totalBytes += meta.len
+				totalBytes += metaByteLength(meta)
 			}
 			cursor.continue()
 		}
@@ -362,15 +389,18 @@ export const deleteCachedFileMeta = async (k) => {
 export const deleteCachedChunkPrefix = async (prefix) => {
 	const db = await openChunkCacheDb()
 	if(db == null) return
-	try {
-		const tx = db.transaction([CHUNK_CACHE_STORE_DATA, CHUNK_CACHE_STORE_META], 'readwrite')
-		// Chunk keys are prefix + ':' + chunkId, so the range
-		// [prefix + ':', prefix + ';') covers exactly this file's chunks
-		// (':' immediately precedes ';' in the key ordering)
-		const range = IDBKeyRange.bound(prefix + ':', prefix + ';')
-		tx.objectStore(CHUNK_CACHE_STORE_DATA).delete(range)
-		tx.objectStore(CHUNK_CACHE_STORE_META).delete(range)
+	const stores = openChunkStores(db)
+	if(stores == null) {
+		return
 	}
-	catch(err) {/** best-effort */}
+	// Chunk keys are prefix + ':' + chunkId, so the range
+	// [prefix + ':', prefix + ';') covers exactly this file's chunks
+	// (':' immediately precedes ';' in the key ordering)
+	try {
+		const range = IDBKeyRange.bound(prefix + ':', prefix + ';')
+		stores.dataStore.delete(range)
+		stores.metaStore.delete(range)
+	}
+	catch(err) {/** best-effort: the caller only wants the data gone */}
 }
 

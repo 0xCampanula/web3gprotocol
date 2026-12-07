@@ -14,7 +14,6 @@ const gethfsCuratedRpcs = new Map([
   [97, 'https://bsc-testnet.publicnode.com'],
   [43114, 'https://api.avax.network/ext/bc/C/rpc'],
   [43113, 'https://api.avax-test.network/ext/bc/C/rpc'],
-  [100011, 'https://100011.rpc.thirdweb.com'],
 ])
 
 // The chain list is expensive to build (hundreds of chains, each looked up in
